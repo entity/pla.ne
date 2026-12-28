@@ -814,7 +814,18 @@ export const PHASES = [
 ];
 export const PHASE_IDS = PHASES.map((p) => p.id);
 const PHASE_BY_ID = Object.fromEntries(PHASES.map((p) => [p.id, p]));
-const deepCopy = (o) => (Array.isArray(o) ? o.map(deepCopy) : o && typeof o === "object" ? Object.fromEntries(Object.entries(o).map(([k, v]) => [k, deepCopy(v)])) : o);
+// (plain loops: step() copies the whole state on every call, dozens a frame during a seek)
+const deepCopy = (o) => {
+  if (o === null || typeof o !== "object") return o;
+  if (Array.isArray(o)) {
+    const a = new Array(o.length);
+    for (let i = 0; i < o.length; i++) a[i] = deepCopy(o[i]);
+    return a;
+  }
+  const c = {};
+  for (const k of Object.keys(o)) c[k] = deepCopy(o[k]);
+  return c;
+};
 /** Targets for a phase (a fresh copy, safe to mutate). */
 export function phaseState(id) {
   const p = PHASE_BY_ID[id];

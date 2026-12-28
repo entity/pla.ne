@@ -229,6 +229,14 @@ class GpContext {
     this.nv = 0;
     this.ib = new Uint32Array(3 * 65536);
     this.ni = 0;
+    // the last frame's batch, kept: a part that has not changed is copied out of it (runCopy)
+    this.pvbuf = new ArrayBuffer(16);
+    this.pvu = new Uint32Array(this.pvbuf);
+    this.pib = new Uint32Array(3);
+    this.gen = 1; // counts the batches kept
+    // the frame's draws, in paint order: the geometry of the whole frame is uploaded once (submit()), then drawn by range
+    this.cmds = [];
+    this.from = 0; // the first index of the batch being built
     // the current path, in device px: points and subpaths (start, end, closed)
     this.px = gpF(4096);
     this.py = gpF(4096);
@@ -269,6 +277,8 @@ class GpContext {
     this.depth = 1 - GP_DEPTH;
     this.cleared = false;
     this.pending = false;
+    this.fillKey = null; // the element being filled (earCached)
+    this.fillAt = 0;
   }
   // ---- state
   setTransform(a, b, c, d, e, f) {
@@ -652,7 +662,7 @@ class GpContext {
     this.depth -= GP_DEPTH;
     if (this.depth < -0.999) {
       // (half a million calls since the last clear: never in a frame of this figure) start again over a fresh depth
-      this.flush();
+      this.submit();
       this.clearDepth();
     }
     return z;
@@ -703,6 +713,7 @@ class GpContext {
     let sense = 0;
     let mixed = false;
     let live = 0;
+    this.fillAt = 0;
     for (let s = 0; s < ns; s++) {
       const n = se[s] - ss[s];
       if (n < 3) continue;
@@ -819,7 +830,59 @@ class GpContext {
       return true;
     }
     this.stats.ears++;
-    return this.earClip(idx, m, base);
+    return this.earCached(idx, m, base);
+  }
+  // the ear clipping of an outline as it was found for the same element's outline before (fillKey, set by the caller):
+  // a turning flat outline is an affine image of itself, so its triangles still cut it. Checked, not assumed: they do
+  // exactly when every one still turns the outline's way (they share its edges, so together they are its area); else
+  // it is clipped afresh
+  earCached(idx, m, base) {
+    const key = this.fillKey;
+    if (!key) return this.earClip(idx, m, base);
+    const at = this.fillAt++;
+    const kept = key.ears ?? (key.ears = []);
+    const old = kept[at];
+    const n = 3 * (m - 2);
+    const { px, py } = this;
+    if (old && old.m === m) {
+      const t = old.t;
+      let area = 0;
+      for (let k = 0; k < m; k++) {
+        const j = k + 1 === m ? 0 : k + 1;
+        area += px[idx[k]] * py[idx[j]] - px[idx[j]] * py[idx[k]];
+      }
+      const s = area > 0 ? 1 : -1;
+      let sum = 0;
+      let good = true;
+      for (let k = 0; k < n; k += 3) {
+        const a = idx[t[k]];
+        const b = idx[t[k + 1]];
+        const c = idx[t[k + 2]];
+        const v = ((px[b] - px[a]) * (py[c] - py[a]) - (py[b] - py[a]) * (px[c] - px[a])) * s;
+        if (!(v > 1e-9)) {
+          good = false;
+          break;
+        }
+        sum += v;
+      }
+      if (good && Math.abs(sum - area * s) <= 1e-6 * sum) {
+        this.room(0, n);
+        const ib = this.ib;
+        let ni = this.ni;
+        for (let k = 0; k < n; k++) ib[ni++] = base + t[k];
+        this.ni = ni;
+        return true;
+      }
+    }
+    const ni0 = this.ni;
+    const ok = this.earClip(idx, m, base);
+    // (collinear points dropped: fewer triangles, not kept)
+    if (ok && this.ni - ni0 === n) {
+      const t = old && old.m === m ? old.t : new Uint16Array(n);
+      for (let k = 0; k < n; k++) t[k] = this.ib[ni0 + k] - base;
+      kept[at] = { m, t };
+    } else kept[at] = null;
+    return ok;
   }
   earClip(idx, m, base) {
     const { px, py } = this;
@@ -914,7 +977,6 @@ class GpContext {
   }
   // a fill the triangles cannot express (holes, self-intersection, an even-odd overlap): stencil then cover
   stencilFill(col, z, evenodd) {
-    const gl = this.gl;
     if (this.lost) return;
     this.stats.stencil++;
     this.flush();
@@ -948,7 +1010,12 @@ class GpContext {
     this.vert(x0, y1, z, col);
     this.tri(q, q + 1, q + 2);
     this.tri(q, q + 2, q + 3);
-    this.upload();
+    this.cmds.push({ kind: evenodd ? 2 : 1, start, mid, end: this.ni, blend: this.blendMode, scissor: this.scissor });
+    this.from = this.ni;
+  }
+  // a recorded stencil fill: the stencil pass over [start, mid), the cover quad over [mid, end)
+  drawStencil(start, mid, end, evenodd) {
+    const gl = this.gl;
     gl.enable(gl.STENCIL_TEST);
     gl.colorMask(false, false, false, false);
     gl.depthMask(false);
@@ -965,11 +1032,9 @@ class GpContext {
     gl.depthFunc(gl.LESS);
     gl.stencilFunc(gl.NOTEQUAL, 0, evenodd ? 1 : 0xff);
     gl.stencilOp(gl.ZERO, gl.ZERO, gl.ZERO);
-    gl.drawElements(gl.TRIANGLES, 6, gl.UNSIGNED_INT, mid * 4);
+    gl.drawElements(gl.TRIANGLES, end - mid, gl.UNSIGNED_INT, mid * 4);
     gl.disable(gl.STENCIL_TEST);
     this.stats.draws += 2;
-    this.nv = 0;
-    this.ni = 0;
   }
   // ---- strokes
   stroke(path) {
@@ -1197,6 +1262,29 @@ class GpContext {
       }
       return;
     }
+    if (m === 2 && !closed && cap !== "round") {
+      // one segment (most of the seams and ribs): its quad, with no joins to look for
+      const dx = X[1] - X[0];
+      const dy = Y[1] - Y[0];
+      const l = Math.sqrt(dx * dx + dy * dy);
+      const ux = dx / l;
+      const uy = dy / l;
+      const e = cap === "square" ? ext : 0;
+      const nx = -uy * hw;
+      const ny = ux * hw;
+      const x0 = X[0] - ux * e;
+      const y0 = Y[0] - uy * e;
+      const x1 = X[1] + ux * e;
+      const y1 = Y[1] + uy * e;
+      this.room(4, 6);
+      const p = this.pv(x0 + nx, y0 + ny);
+      const q = this.pv(x0 - nx, y0 - ny);
+      const r = this.pv(x1 - nx, y1 - ny);
+      const t = this.pv(x1 + nx, y1 + ny);
+      this.t3(p, q, r);
+      this.t3(p, r, t);
+      return;
+    }
     const segs = closed ? m : m - 1;
     const NX = this.snx;
     const NY = this.sny;
@@ -1380,7 +1468,7 @@ class GpContext {
     const alpha = c0.a * this.globalAlpha;
     if (alpha <= 0 || !text) return;
     this.stats.text++;
-    this.flush();
+    this.submit(); // (a quad of its own program: what was recorded before it is drawn first)
     const gl = this.gl;
     const s = this.scaleOf();
     const key = [text, this.font, this.textAlign, this.textBaseline, this.letterSpacing, this.fillStyle, Math.round(s * 64)].join("|");
@@ -1508,7 +1596,7 @@ class GpContext {
   }
   clearRect(x, y, w, h) {
     this.begin();
-    this.flush();
+    this.submit();
     if (this.lost) return;
     const gl = this.gl;
     // device px under the current transform (the painter clears under the identity)
@@ -1642,10 +1730,14 @@ class GpContext {
     gl.enable(gl.BLEND);
     this.blendNow();
     gl.disable(gl.CULL_FACE);
+    this.scissorNow();
+  }
+  scissorNow() {
+    const gl = this.gl;
     if (this.scissor) {
       const r = this.scissor;
       gl.enable(gl.SCISSOR_TEST);
-      gl.scissor(r[0], H - r[3], Math.max(0, r[2] - r[0]), Math.max(0, r[3] - r[1]));
+      gl.scissor(r[0], this.fbH - r[3], Math.max(0, r[2] - r[0]), Math.max(0, r[3] - r[1]));
     } else gl.disable(gl.SCISSOR_TEST);
   }
   upload() {
@@ -1660,24 +1752,112 @@ class GpContext {
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, this.ib.subarray(0, this.ni), gl.STREAM_DRAW);
     this.stats.verts += this.nv;
   }
-  // draw the batch so far
+  // end the batch so far: recorded with its composite mode and scissor, drawn by submit()
   flush() {
-    if (this.ni === 0 || this.lost) {
-      this.nv = 0;
-      this.ni = 0;
+    if (this.ni === this.from) return;
+    this.cmds.push({ kind: 0, start: this.from, mid: this.ni, end: this.ni, blend: this.blendMode, scissor: this.scissor });
+    this.from = this.ni;
+  }
+  // a part's drawing between runStart and runEnd is one range of the batch, unless it cut the batch (a stencil fill, a
+  // blend mode, text). runEnd gives the range; the next frame's runCopy appends it from the kept batch, moved to its new
+  // place in the vertex list and the depth order, in place of drawing the part again
+  runStart() {
+    this.rg = this.gen;
+    this.rc = this.cmds.length;
+    this.rv = this.nv;
+    this.ri = this.ni;
+    this.rz = this.depth;
+    this.rb = this.blendMode;
+  }
+  runEnd(out) {
+    if (this.rg !== this.gen || this.rc !== this.cmds.length || this.rb !== "source-over" || this.blendMode !== "source-over" || this.depth > this.rz) {
+      out.gen = 0;
       return;
     }
-    const gl = this.gl;
-    if (this.upload() === false) {
-      this.nv = 0;
-      this.ni = 0;
-      return;
+    out.gen = this.gen;
+    out.v = this.rv;
+    out.nv = this.nv - this.rv;
+    out.i = this.ri;
+    out.ni = this.ni - this.ri;
+    out.z = this.rz;
+    out.dz = this.rz - this.depth;
+  }
+  runCopy(r) {
+    if (r.gen !== this.gen - 1 || this.lost || this.depth - r.dz < -0.99) return false;
+    this.begin();
+    if (this.globalCompositeOperation !== this.blendMode) this.mode();
+    if (this.blendMode !== "source-over") return false;
+    const { nv, ni } = r;
+    const v = this.nv;
+    const i = this.ni;
+    const z = this.depth;
+    if (nv) {
+      this.room(nv, ni);
+      this.vu.set(this.pvu.subarray(4 * r.v, 4 * (r.v + nv)), 4 * v);
+      if (z !== r.z) {
+        // the depth as whole steps from the part's first, so no rounding builds up over the frames
+        const vf = this.vf;
+        const z0 = r.z;
+        for (let k = 4 * v + 2, end = 4 * (v + nv); k < end; k += 4) vf[k] = z - Math.round((z0 - vf[k]) / GP_DEPTH) * GP_DEPTH;
+      }
+      const ib = this.ib;
+      const pib = this.pib;
+      const by = v - r.v;
+      if (by === 0) ib.set(pib.subarray(r.i, r.i + ni), i);
+      else for (let k = 0, from = r.i; k < ni; k++) ib[i + k] = pib[from + k] + by;
+      this.nv = v + nv;
+      this.ni = i + ni;
     }
-    gl.drawElements(gl.TRIANGLES, this.ni, gl.UNSIGNED_INT, 0);
-    gl.bindVertexArray(null);
-    this.stats.draws++;
+    this.depth = z - r.dz;
+    r.gen = this.gen;
+    r.v = v;
+    r.i = i;
+    r.z = z;
+    return true;
+  }
+  // upload everything recorded in one piece and draw it in order (an upload per batch was about 280 a frame, 6 MB)
+  submit() {
+    this.flush();
+    const cmds = this.cmds;
+    if (cmds.length && !this.lost) {
+      const { blendMode, scissor } = this;
+      if (this.upload() !== false) {
+        const gl = this.gl;
+        for (const c of cmds) {
+          if (c.blend !== this.blendMode) {
+            this.blendMode = c.blend;
+            this.blendNow();
+          }
+          if (c.scissor !== this.scissor) {
+            this.scissor = c.scissor;
+            this.scissorNow();
+          }
+          if (c.kind === 0) {
+            gl.drawElements(gl.TRIANGLES, c.end - c.start, gl.UNSIGNED_INT, c.start * 4);
+            this.stats.draws++;
+          } else this.drawStencil(c.start, c.mid, c.end, c.kind === 2);
+        }
+        gl.bindVertexArray(null);
+      }
+      this.blendMode = blendMode;
+      this.scissor = scissor;
+      // keep this batch for the next frame (not a repaint of a few rects: the whole frame before it stays the kept one)
+      if (cmds.some((c) => c.scissor === null)) {
+        const { vbuf, vu, ib } = this;
+        this.vbuf = this.pvbuf;
+        this.vf = new Float32Array(this.vbuf);
+        this.vu = this.pvu;
+        this.ib = this.pib;
+        this.pvbuf = vbuf;
+        this.pvu = vu;
+        this.pib = ib;
+        this.gen++;
+      }
+    }
+    cmds.length = 0;
     this.nv = 0;
     this.ni = 0;
+    this.from = 0;
   }
   // the first drawing call since the last commit schedules one (after the painter's synchronous paint)
   begin() {
@@ -1686,9 +1866,10 @@ class GpContext {
     queueMicrotask(() => this.commit());
   }
   commit() {
+    if (this.lost) this.submit(); // (drops what was recorded)
     if (!this.pending || this.lost) return;
     this.pending = false;
-    this.flush();
+    this.submit();
     const gl = this.gl;
     if (this.target() === false) return;
     gl.disable(gl.SCISSOR_TEST);
@@ -2067,7 +2248,8 @@ function gpMountWith(stage, controller, options, async) {
     next.paint();
     if (typeof console !== "undefined") console.info("gl painter: context lost, the canvas painter took over");
   };
-  const able = gpCapable(options.samples ?? 4);
+  // (asked once a page: the probe makes and drops a context, 40 ms in the middle of a theme switch)
+  const able = (globalThis.__gpAble ??= gpCapable(options.samples ?? 4));
   if (!able.ok) {
     // the canvas painter, as the page would mount it without this option
     if (typeof console !== "undefined") console.info(`gl painter: ${able.why}; the canvas painter draws the airframe`);

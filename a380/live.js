@@ -104,8 +104,29 @@ let toolTurn = false; // a tool turned the controller: the next tick must set (n
 let toolTickQueued = false;
 let lastSetMs = 0;
 let ema = 0;
+let cabDim = null; // --a3-cab-dim: the theme's (a theme switch remounts), read once: a read after the dimmer's writes forced a style pass
 let half = false;
 let frameIndex = 0;
+// the landing gear's legs, wheels and stays: stowed behind shut doors they are inside the airframe from every bearing
+// (tools/stowvis.mjs, whose names these are) while the main deck's crown is down
+// (cut.md, cabin 0.4), so the controller leaves them out
+let stowedRuns = null;
+let gearHidden = false;
+const gearSealed = () => {
+  const g = sim.state.gear;
+  return g.stage === "up" && !g.leg && !g.body && !g.doors && pv.cabin <= 0.4 && !inspect && !transit && !pv.gearShow && !(pv.deckPlan > 0);
+};
+// a channel's creep is drawn once it adds up to a fifth of a device pixel, or as it stops: the long climb trims the nose
+// by about a thousandth of a degree a frame, and the cutaway eases home over many seconds, and each such step solved
+// and painted the airframe again. `reach`: the most viewBox units one unit of the channel moves anything
+const creep = {};
+function heldChannel(name, value, reach) {
+  const c = (creep[name] ??= { drawn: value, last: NaN });
+  const px = Math.abs(value - c.drawn) * reach * ((stageWidth ?? VB.w) / VB.w) * (pv.zoom || 1) * (window.devicePixelRatio || 1);
+  if (px >= 0.2 || value === c.last || still.matches) c.drawn = value;
+  c.last = value;
+  return c.drawn;
+}
 let lastValues = null;
 let airMoved = true;
 const controller = await (TURN.mountAsync ?? TURN.mount)(stage, DATA.turn, { // fu/perf: two tasks (review r1) fu/perf end
@@ -148,9 +169,12 @@ own = false;
 const glInfo = A3GL.init({ stage, controller, data: DATA.gl, light: LIGHT });
 A3.glInfo = glInfo;
 // a restored WebGL context (gl/harness.js rebuilt its programs): redraw from the current pose
+// (the programs can be ready while the mount still yields, before the loop's own variables exist: the throw ended the
+// harness's polling, and the first tick draws from them anyway)
+let loopMade = false;
 A3GL.onRestore = () => {
   airMoved = true;
-  wake();
+  if (loopMade) wake();
 };
 if (glInfo && glInfo.renderer) console.info(`a380 gl: ${glInfo.ok ? "on" : "fallback"} · ${glInfo.renderer} · uniforms ${glInfo.need}/${glInfo.max} · compile ${glInfo.compileMs} ms`);
 // fu/lights: the mount in three tasks, not one of about 465 ms (follow-up item 34: no task over 300 ms at mount). The
@@ -177,8 +201,10 @@ const GL_DEFAULT = true; // the GL painter by default (?painter=canvas forces th
 const GL_PAINTER = typeof GLPAINT !== "undefined" && (GL_QUERY !== null && GL_QUERY.get("painter") === "gl" || (GL_DEFAULT && (GL_QUERY === null || GL_QUERY.get("painter") !== "canvas")));
 const GL_OPTIONS = GL_PAINTER && GL_QUERY !== null ? { tee: GL_QUERY.get("tee") === "1", samples: Number(GL_QUERY.get("samples") ?? 4) } : {};
 // f3-painter end
-if (DATA.painter === "canvas" && typeof CANVAS2D !== "undefined") canvas = await (GL_PAINTER ? GLPAINT.mountAsync : CANVAS2D.mountAsync ?? CANVAS2D.mount)(stage, controller, { only: ["airframe"], vary: varyMap, effects: Object.keys(A3.effects).length ? A3.effects : null, maxRatio: 2, ...GL_OPTIONS }); // fu/perf: the compile in tasks of 40 parts (review r1) fu/perf end
+if (DATA.painter === "canvas" && typeof CANVAS2D !== "undefined") canvas = await (GL_PAINTER ? GLPAINT.mountAsync : CANVAS2D.mountAsync ?? CANVAS2D.mount)(stage, controller, { only: ["airframe"], pace: typeof A3RT_pace === "function" ? A3RT_pace : null, vary: varyMap, effects: Object.keys(A3.effects).length ? A3.effects : null, maxRatio: 2, ...GL_OPTIONS }); // fu/perf: the compile in tasks of 40 parts (review r1) fu/perf end
 A3.canvas = canvas;
+// under a running figure (a theme switch) the rest of the mount is a task of its own
+if (typeof A3RT_pace === "function") await A3RT_pace();
 const varyEls = {};
 const POOL_VARY = /^a3-m8-(pool|bpool|spool)/; // merge r2: the fallback light pools (see the vary writer)
 const refreshVaryEls = () => {
@@ -1503,7 +1529,7 @@ figureEl.addEventListener("keyup", onFigureKeyUp);
 // or the root, never an input, a link or another widget), only while the figure is on screen, and not Home (the page's
 // own scroll-to-top). A page with more than one figure keeps the figure-scoped listener alone; a host page can turn
 // this off with <html data-a3-keys="figure">
-const pageKeys = () => document.querySelectorAll(".a3-stage").length === 1 && document.documentElement.dataset.a3Keys !== "figure";
+const pageKeys = () => stage.ownerDocument.querySelectorAll(".a3-stage").length === 1 && document.documentElement.dataset.a3Keys !== "figure";
 const aimedAtPage = (e) => (e.target === document.body || e.target === document.documentElement) && e.key !== "Home";
 const figureOnScreen = () => {
   const r = figureEl.getBoundingClientRect();
@@ -1981,7 +2007,8 @@ function transitTurn(dt) {
   pv.turn = T.turn0 + (T.turn1 - T.turn0) * smootherStep(u);
   if (T.t >= T.dOut + T.dTurn + T.dIn) {
     pv.turn = T.turn1;
-    transit = null;
+    if (inspect) T.done = true; // applyView lands on the view, then drops the transit
+    else transit = null;
   }
 }
 /** The transit's zoom and centre now: [zoom, cx, cy]. */
@@ -2210,6 +2237,9 @@ function applyView(dt, calm) {
     env.cx.x = x;
     env.cy.x = y;
     env.zoom.v = env.cx.v = env.cy.v = 0;
+    // the path's own last point is drawn: dropped a tick earlier, a long frame near the end left what remained of the zoom
+    // to the view's spring, which took 3 s over it (a 0.85 s zoom)
+    if (transit.done) transit = null;
   } else {
     settle(env.zoom, zoom, dt, 0.6, calm);
     settle(env.cx, cx, dt, 0.6, calm);
@@ -2279,8 +2309,10 @@ let lastPaintView = null;
 let lastBearingT = 0;
 let lastFadeKey = ""; // which fade classes hold their parts under half (picking): a change re-picks under the pointer
 let modelChanged = true;
+loopMade = true;
+let warming = typeof A3RT_CARRY !== "undefined" && Boolean(A3RT_CARRY && A3RT_CARRY.take); // a theme switch's figure, built and warmed under the one it replaces: its loop waits
 function wake() {
-  if (!frame && visible) frame = requestAnimationFrame(tick);
+  if (!frame && visible && !warming) frame = requestAnimationFrame(tick);
 }
 function tick(now) {
   frame = 0;
@@ -2519,6 +2551,8 @@ function tick(now) {
   pv.first = pv.glShare;
   // 4. channels, 5. follow and set (adaptive half rate above 14 ms)
   const ch = F.channelsOf(sim.state, pv);
+  ch.pitch = heldChannel("pitch", ch.pitch, 7); // 400 units from the pivot to the nose
+  ch.cabin = heldChannel("cabin", ch.cabin, 170); // the steepest crown: 60 units over 0.55, eased
   A3.ch = ch;
   A3.state = sim.state;
   const values = follow(ch);
@@ -2543,7 +2577,18 @@ function tick(now) {
   const changed = env.detail.x !== lastDetail || !lastValues || Object.keys(values).some((key) => (typeof values[key] === "number" ? Math.abs(values[key] - lastValues[key]) > 1e-6 : !samePose(values[key], lastValues[key]))); // fu/perf end
   frameIndex++;
   let setRan = false;
-  if (changed && (!half || frameIndex % 2 === 0)) {
+  const sealed = Boolean(controller.hide) && gearSealed();
+  if (sealed !== gearHidden) {
+    gearHidden = sealed;
+    if (sealed && !stowedRuns) {
+      const runs = controller.scene().runs;
+      stowedRuns = new Uint8Array(runs.length);
+      for (const run of runs) if (/^(nlg|wlg|blg)\./.test(run.name) && !/door|fairing|keel/.test(run.name)) stowedRuns[run.index] = 1;
+    }
+    controller.hide(sealed ? stowedRuns : null);
+    toolTurn = true; // drawn now, whatever moved
+  }
+  if ((changed || toolTurn) && (!half || frameIndex % 2 === 0)) {
     setRan = true;
     own = true;
     const t0 = performance.now();
@@ -2552,11 +2597,14 @@ function tick(now) {
     lastSetMs = performance.now() - t0;
     if (!inspect) measureFigureTop(); // the composition follows the pose (applyView)
     own = false;
-    ema = ema ? 0.9 * ema + 0.1 * lastSetMs : lastSetMs;
-    // half rate (DESIGN §5.11 lever 1, review round 3): from a 10 ms set() (the turn measured 12.9 ms on a desktop GPU
-    // and stayed at full rate under the old 14 ms threshold); back to full rate under 6 ms
-    if (ema > 10) half = true;
-    else if (ema < 6) half = false;
+    // the mount's first set() runs cold code and a stall is not the pose's cost: neither may latch half rate, which
+    // draws the airframe on alternate frames (a tour that ran 21 ms, 4 ms, 21 ms, 4 ms for seconds after the load)
+    if (mounted) ema = ema ? 0.9 * ema + 0.1 * Math.min(lastSetMs, 20) : Math.min(lastSetMs, 10);
+    // half rate (DESIGN §5.11 lever 1): from a 14 ms set(), back to full rate under 11 ms. It does not raise the poses a
+    // second, it alternates long and short frames, so only a machine that cannot hold the rate takes it (at 10 and 6 ms
+    // a fast desktop, about 8 ms a set() while the light programs link, stayed in it)
+    if (ema > 14) half = true;
+    else if (ema < 11) half = false;
     lastValues = values;
     toolTurn = false;
     mounted = true;
@@ -2611,7 +2659,7 @@ function tick(now) {
     // fu/perf: the painter tints the cabin faces at paint time (kit patch 24, PLAN item 42), no 80 ms re-bake
     if (canvas && canvas.tint && cabinMixCanvas !== mix) {
       cabinMixCanvas = mix;
-      restyled = canvas.tint(CABIN_RUN, getComputedStyle(stage).getPropertyValue("--a3-cab-dim").trim(), Math.round((1 - mix) * (LIGHT ? 35 : 50)) / 100);
+      restyled = canvas.tint(CABIN_RUN, (cabDim ??= getComputedStyle(stage).getPropertyValue("--a3-cab-dim").trim()), Math.round((1 - mix) * (LIGHT ? 35 : 50)) / 100);
     } else // fu/perf end
     if (canvas && canvas.restyle && pv.cabin > 0 && cabinMixCanvas !== mix) {
       cabinMixCanvas = mix;
@@ -2734,8 +2782,9 @@ function tick(now) {
   // envelopes no longer keep a paused page awake, see gl/passes.js animating)
   const glFading = env.glShare.x !== (A3GL.ok ? 1 : 0);
   const animating = moving || paintOwed || restoring || glFading || (!calm && quietFrames < 20); // f3-perf: paintOwed
-  if (visible && animating) frame = requestAnimationFrame(tick);
+  if (visible && animating && !warming) frame = requestAnimationFrame(tick);
   else last = 0; // the next wake starts with a fresh dt, not the time spent asleep
+  if (painted && stage.hasAttribute("data-booting")) stage.removeAttribute("data-booting");
   void lastBearingT;
   void modelChanged;
 }
@@ -2754,7 +2803,8 @@ still.addEventListener("change", () => {
 // data, and its restore in the remounted figure of the other theme. Carried: the model and its overrides, the page
 // values and springs (zoom, centre, cutaway, lights), the rewind history, the tour, the pause, a seek, the reader's
 // settings, the turntable and its inertia, Inspect and a view change in flight, an armed action and the idle timer.
-// Not carried: render caches, the quality governor and the WebGL fade-in, which start as on a first load
+// Not carried: render caches and the quality governor, which start as on a first load. The figure it replaces keeps
+// running while this one mounts, so the state is taken twice: peek() to warm up on, take() (which stops it) to show
 const carryLets = () => ({ historyClock, seekRecorded, idleArmed, holdAt, wasSettled, reducedTugHeld, doneSaid, tugSaid, readerCabin, tourCut, engSeq, lever, leverDir, checkT, checkStill, omega, turnTarget, clock, inspectCabin });
 A3.snapshot = () =>
   structuredClone({
@@ -2770,12 +2820,15 @@ A3.snapshot = () =>
     lightState,
     idleLeft: idleArmed && pv.mode === "hold" ? Math.max(0, idleDue - performance.now()) : null,
   });
-if (typeof A3RT_CARRY !== "undefined" && A3RT_CARRY) {
-  const C = A3RT_CARRY;
+const carry = typeof A3RT_CARRY !== "undefined" ? A3RT_CARRY : null;
+const restore = (C) => {
+  clearTimeout(idleTimer);
+  armed = inspect = transit = null;
   sim = C.sim;
   const { glShare: _glShare, first: _first, ...pvCarried } = C.pv;
   Object.assign(pv, pvCarried);
   Object.assign(env, C.env);
+  history.length = 0;
   history.push(...C.history);
   ({ historyClock, seekRecorded, idleArmed, holdAt, wasSettled, reducedTugHeld, doneSaid, tugSaid, readerCabin, tourCut, engSeq, lever, leverDir, checkT, checkStill, omega, turnTarget, clock, inspectCabin } = C.lets);
   if (C.armed && ARMED[C.armed.kind]) armed = { ...C.armed, then: () => ARMED[C.armed.kind](C.armed.arg) };
@@ -2787,13 +2840,54 @@ if (typeof A3RT_CARRY !== "undefined" && A3RT_CARRY) {
   nameView(viewOf(pv.inspect));
   if (C.idleLeft !== null) idleTimer = armIdle(C.idleLeft);
   A3.state = sim.state;
+};
+/**
+ * The figure's code run on its own state before it is shown, a part of the airframe at a time and a frame apart: the
+ * first full frame of a fresh boot took 200-280 ms (nothing compiled yet), with the page held still. Then a whole tick,
+ * with the lights already up if their programs link in the next few frames, so the swap is one ordinary frame.
+ */
+async function warmUp() {
+  const runs = controller.scene().runs.length;
+  if (canvas && controller.hide) {
+    const values = follow(F.channelsOf(sim.state, pv));
+    const mask = new Uint8Array(runs);
+    for (let at = 0; at < runs; at += 160) {
+      mask.fill(1);
+      mask.fill(0, at, at + 160);
+      controller.hide(mask);
+      own = true;
+      controller.set(values, { detail: 1 });
+      own = false;
+      await A3RT_pace();
+      canvas.paint();
+      await A3RT_pace();
+    }
+    controller.hide(null);
+    gearHidden = false;
+    toolTurn = true;
+  }
+  for (let i = 0; i < 4 && A3GL.info && A3GL.info.pending; i++) await A3RT_pace(true);
+  if (A3GL.ok) env.glShare = { x: 1, v: 0 };
+  tick(performance.now());
+  await A3RT_pace(true);
 }
-syncLever();
-syncLegend();
-writeReadout();
+const syncAll = () => {
+  syncLever();
+  syncLegend();
+  writeReadout();
+};
+if (carry && carry.take) await A3RT_pace();
+if (carry) restore(carry.peek ? carry.peek() : carry);
+syncAll();
 // fu/lights: the first tick in a task of its own (item 34)
 await new Promise((done) => setTimeout(done, 0));
 // fu/lights end
+if (carry && carry.take) {
+  await warmUp();
+  restore(carry.take());
+  syncAll();
+  warming = false;
+}
 // one synchronous frame so the first paint is the real state (reduced motion keeps it)
 // fu/perf: the IntersectionObserver may already have reported the stage and woken the loop (the mount yields now):
 // keep what it saw, and one loop

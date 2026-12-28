@@ -1,0 +1,2 @@
+# The page build matches on LF: a CRLF checkout (Git for Windows) drops the module scripts from the page without an error
+* text=auto eol=lf

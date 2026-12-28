@@ -4,8 +4,9 @@
 //
 // Groups. `cabin` and `cockpit` are free ROOT groups with origin kit [0, 0, 0]. Each carries a sync rule:
 // while synced its pose is exactly pitch's world pose (follow.mjs syncPose), otherwise F.PARKED (far above).
-//   cabin:   synced while the channel cabin > 0 (the crowns are still closed at small values: the interior
-//            is enclosed by single-facet walls, floors and cut pieces, DESIGN §5.1);
+//   cabin:   synced while the channel cabin > CABIN_SYNC (0.15, where the crowns start to lift: under it the
+//            interior is enclosed by single-facet walls, floors and cut pieces, DESIGN §5.1); the main deck
+//            bay's groups from MAIN_SYNC (0.4), where its own crown does;
 //   cockpit: synced while the group value cut.fd > W.COCKPIT_SYNC (14.5 units: the canopy, bottom 6.012 m,
 //            has lifted 1.45 m, clear of the tallest flight-deck part, 7.442 m). Every cockpit part carries
 //            the root class `a3-fd` (added by page script before the painters mount, see build()), whose vary
@@ -86,7 +87,7 @@ export function groups(ctx) {
   const { W } = ctx;
   ctx.group("cabin", { free: { origin: [0, 0, 0] } });
   ctx.group("cockpit", { free: { origin: [0, 0, 0] } });
-  ctx.rule({ group: "cabin", sync: { channel: "cabin", above: 0 } });
+  ctx.rule({ group: "cabin", sync: { channel: "cabin", above: CABIN_SYNC } });
   ctx.rule({ group: "cockpit", sync: { channel: "cut.fd", above: W.COCKPIT_SYNC } });
   // WORKAROUND (requests/M7.md S6): one more synced free group per bay and per seat column, so pairs across
   // an aisle are paired at runtime (screen box, then a GJK plane cached for good: their relative pose never
@@ -94,7 +95,7 @@ export function groups(ctx) {
   // same-group pairs of a free group by their screen boxes.
   if (SPLIT) for (const g of splitGroups(ctx)) {
     ctx.group(g, { free: { origin: [0, 0, 0] } });
-    ctx.rule({ group: g, sync: { channel: "cabin", above: 0 } });
+    ctx.rule({ group: g, sync: { channel: "cabin", above: /^cabin\.m(\.|$)/.test(g) ? MAIN_SYNC : CABIN_SYNC } });
   }
   if (SPLIT) for (const g of SPLIT_COCKPIT) {
     ctx.group(g, { free: { origin: [0, 0, 0] } });
@@ -115,6 +116,12 @@ export function groups(ctx) {
     ctx.rule({ group: b.group, sync: { channel: b.channel, above: b.above } });
   }
 }
+/**
+ * The cabin's sync: the crowns stand shut until the channel passes the first step of their tables (W.CUTS), so up to there
+ * the interior is sealed in and stays parked. From 0 it was solved and drawn, unseen, through the ease's long tail.
+ */
+const CABIN_SYNC = 0.15;
+const MAIN_SYNC = 0.4; // the main deck bay's crown (cut.md) lifts later
 /** The flight deck's aft group: the rear bulkhead and stowage, synced at cut.fd > AFT_SYNC (canopy bottom 8.41 m). */
 const AFT_GROUP = "cockpit.aft";
 const AFT_GROUPS = [AFT_GROUP, `${AFT_GROUP}.l`, `${AFT_GROUP}.r`];

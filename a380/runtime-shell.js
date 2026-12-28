@@ -44,8 +44,10 @@ window.__A3RT = (() => {
     }
     R.ctxs.clear();
   }
-  async function boot(THEME, A3RT_CARRY = null) {
-    if (live) throw new Error("a380: a figure is live; dispose it before booting another");
+  // `A3RT_CARRY`: another figure's state to start from, or { peek, take } while that figure still runs (a theme switch:
+  // take() must stop it). `root`: the element the figure's markup is in, when the page holds two
+  async function boot(THEME, A3RT_CARRY = null, root = realDoc) {
+    if (live && !(A3RT_CARRY && A3RT_CARRY.take)) throw new Error("a380: a figure is live; dispose it before booting another");
     const R = { dead: false, raf: new Set(), timers: new Set(), intervals: new Set(), docL: [], mql: [], obs: [], ctxs: new Set() };
     live = R;
     // the boot's own frame callbacks and timers: none runs after dispose()
@@ -110,6 +112,20 @@ window.__A3RT = (() => {
       R.docL.push([type, fn, opts]);
       realDoc.addEventListener(type, fn, opts);
     };
+    // and its document.querySelector( calls as these: its own markup's, not the other figure's
+    const A3RT_find = (sel) => root.querySelector(sel);
+    const A3RT_findAll = (sel) => root.querySelectorAll(sel);
+    // a mount under a running figure works for about 32 ms, then lets that figure have a frame: smaller pieces, each waiting
+    // for its own frame, took 3-4 s at 60 Hz. pace(true) gives the frame now; null for a mount with nothing running
+    let workFrom = W.performance.now();
+    const A3RT_pace =
+      A3RT_CARRY && A3RT_CARRY.take
+        ? async (now = false) => {
+            if (!now && W.performance.now() - workFrom < 32) return;
+            await new Promise((done) => requestAnimationFrame(() => setTimeout(done, 0)));
+            workFrom = W.performance.now();
+          }
+        : null;
     const ResizeObserver = class extends W.ResizeObserver {
       constructor(cb) {
         super(cb);
