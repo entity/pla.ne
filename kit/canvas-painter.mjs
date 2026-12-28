@@ -615,7 +615,13 @@ async function cpMountAsync(stage, controller, options = {}) {
   const yieldTask = () => new Promise((done) => setTimeout(done, 0));
   const pending = [];
   const painter = cpMountWith(stage, controller, options, pending);
-  for (let at = 0; at < pending.length; at += chunk) {
+  // (or, with a `pace`, part by part, giving way when it says: the page has something else moving)
+  if (options.pace)
+    for (const job of pending) {
+      job();
+      await options.pace();
+    }
+  else for (let at = 0; at < pending.length; at += chunk) {
     await yieldTask();
     for (const job of pending.slice(at, at + chunk)) job();
   }

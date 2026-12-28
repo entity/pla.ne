@@ -548,15 +548,19 @@ syncRadios();
 const other = () => (current === "light" ? "dark" : "light");
 const idle = window.requestIdleCallback ?? ((fn) => setTimeout(fn, 200));
 // (a deadline: the running figure leaves no idle time, so the files were fetched at the first switch, which waited)
-const prefetch = () =>
-  idle(() => {
-    import(new URL(ASSETS[other()].js, document.baseURI).href).catch(() => {});
-    payloadText(other()).catch(() => {});
-  }, { timeout: 1500 });
+const fetchOther = () => {
+  import(new URL(ASSETS[other()].js, document.baseURI).href).catch(() => {});
+  payloadText(other()).catch(() => {});
+};
+const prefetch = () => idle(fetchOther, { timeout: 500 });
+// and at once when the pointer or the keyboard reaches the switch: a click before the prefetch waited for the files
+const themes = document.querySelector(".site-theme");
+if (themes) for (const type of ["pointerenter", "focusin"]) themes.addEventListener(type, fetchOther, { once: true });
 (function wait(n) {
   const A = window.__a380;
   const g = A && A.glInfo;
-  if (n > 120 || !g || (g.pending === 0 && (!g.ok || A.pv.glShare >= 0.999))) prefetch();
+  // (or a second after the figure: first light can take several, and a switch before it waited for the files)
+  if (n > 3 || !g || (g.pending === 0 && (!g.ok || A.pv.glShare >= 0.999))) prefetch();
   else setTimeout(() => wait(n + 1), 250);
 })(0);
 if (want() !== current) apply(false);`;

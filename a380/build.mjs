@@ -842,7 +842,7 @@ const install = `await (async () => {
     const svg = document.querySelector(\`svg[data-live="\${name}"]\`);
     if (svg && p[name] !== undefined) {
       // under a running figure (a theme switch) the parts go in a few at a time: their first style pass is 50 ms
-      const parts = typeof A3RT_CARRY !== "undefined" && A3RT_CARRY && name === "airframe";
+      const parts = typeof A3RT_pace === "function" && name === "airframe";
       if (!parts) svg.innerHTML = p[name];
       else {
         svg.style.opacity = "0";
@@ -853,9 +853,9 @@ const install = `await (async () => {
         list.replaceChildren();
         svg.append(...held.childNodes);
         const into = list === held ? svg : list;
-        for (let at = 0; at < kids.length; at += 120) {
-          into.append(...kids.slice(at, at + 120));
-          await new Promise((done) => requestAnimationFrame(() => setTimeout(done, 0)));
+        for (let at = 0; at < kids.length; at += 300) {
+          into.append(...kids.slice(at, at + 300));
+          await A3RT_pace(true);
         }
       }
     }

@@ -201,10 +201,10 @@ const GL_DEFAULT = true; // the GL painter by default (?painter=canvas forces th
 const GL_PAINTER = typeof GLPAINT !== "undefined" && (GL_QUERY !== null && GL_QUERY.get("painter") === "gl" || (GL_DEFAULT && (GL_QUERY === null || GL_QUERY.get("painter") !== "canvas")));
 const GL_OPTIONS = GL_PAINTER && GL_QUERY !== null ? { tee: GL_QUERY.get("tee") === "1", samples: Number(GL_QUERY.get("samples") ?? 4) } : {};
 // f3-painter end
-if (DATA.painter === "canvas" && typeof CANVAS2D !== "undefined") canvas = await (GL_PAINTER ? GLPAINT.mountAsync : CANVAS2D.mountAsync ?? CANVAS2D.mount)(stage, controller, { only: ["airframe"], chunk: typeof A3RT_CARRY !== "undefined" && A3RT_CARRY ? 20 : 40, vary: varyMap, effects: Object.keys(A3.effects).length ? A3.effects : null, maxRatio: 2, ...GL_OPTIONS }); // fu/perf: the compile in tasks of 40 parts (review r1) fu/perf end
+if (DATA.painter === "canvas" && typeof CANVAS2D !== "undefined") canvas = await (GL_PAINTER ? GLPAINT.mountAsync : CANVAS2D.mountAsync ?? CANVAS2D.mount)(stage, controller, { only: ["airframe"], pace: typeof A3RT_pace === "function" ? A3RT_pace : null, vary: varyMap, effects: Object.keys(A3.effects).length ? A3.effects : null, maxRatio: 2, ...GL_OPTIONS }); // fu/perf: the compile in tasks of 40 parts (review r1) fu/perf end
 A3.canvas = canvas;
 // under a running figure (a theme switch) the rest of the mount is a task of its own
-if (typeof A3RT_CARRY !== "undefined" && A3RT_CARRY) await new Promise((done) => requestAnimationFrame(() => setTimeout(done, 0)));
+if (typeof A3RT_pace === "function") await A3RT_pace();
 const varyEls = {};
 const POOL_VARY = /^a3-m8-(pool|bpool|spool)/; // merge r2: the fallback light pools (see the vary writer)
 const refreshVaryEls = () => {
@@ -2843,43 +2843,40 @@ const restore = (C) => {
 };
 /**
  * The figure's code run on its own state before it is shown, a part of the airframe at a time and a frame apart: the
- * first full frame of a fresh boot took 200-280 ms (nothing compiled yet), with the page held still. Then a few whole
- * ticks, with the lights already up if their programs have linked, so the swap is one ordinary frame.
+ * first full frame of a fresh boot took 200-280 ms (nothing compiled yet), with the page held still. Then a whole tick,
+ * with the lights already up if their programs link in the next few frames, so the swap is one ordinary frame.
  */
 async function warmUp() {
-  const beat = () => new Promise((done) => requestAnimationFrame(() => setTimeout(done, 0)));
   const runs = controller.scene().runs.length;
   if (canvas && controller.hide) {
     const values = follow(F.channelsOf(sim.state, pv));
     const mask = new Uint8Array(runs);
-    for (let at = 0; at < runs; at += 100) {
+    for (let at = 0; at < runs; at += 160) {
       mask.fill(1);
-      mask.fill(0, at, at + 100);
+      mask.fill(0, at, at + 160);
       controller.hide(mask);
       own = true;
       controller.set(values, { detail: 1 });
       own = false;
-      await beat();
+      await A3RT_pace();
       canvas.paint();
-      await beat();
+      await A3RT_pace();
     }
     controller.hide(null);
     gearHidden = false;
     toolTurn = true;
   }
-  for (let i = 0; i < 60 && A3GL.info && A3GL.info.pending; i++) await beat();
+  for (let i = 0; i < 4 && A3GL.info && A3GL.info.pending; i++) await A3RT_pace(true);
   if (A3GL.ok) env.glShare = { x: 1, v: 0 };
-  for (let i = 0; i < 4; i++) {
-    tick(performance.now());
-    await beat();
-  }
+  tick(performance.now());
+  await A3RT_pace(true);
 }
 const syncAll = () => {
   syncLever();
   syncLegend();
   writeReadout();
 };
-if (carry && carry.take) await new Promise((done) => requestAnimationFrame(() => setTimeout(done, 0)));
+if (carry && carry.take) await A3RT_pace();
 if (carry) restore(carry.peek ? carry.peek() : carry);
 syncAll();
 // fu/lights: the first tick in a task of its own (item 34)
