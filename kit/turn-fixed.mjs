@@ -918,37 +918,44 @@ function t3SubPairsOf(text) {
   return list;
 }
 
+// the kinds whose preparation reads the unit (their facet counts and tolerances); every other run, every cloud and every
+// layer list is the same at any unit
+const t3ByUnit = (run) => run.kind === "round" || run.kind === "ball" || run.kind === "lathe";
+
+function t3PrepareRun(data, part, index, unit) {
+  const P = data.P;
+  const run = { index, name: part.name, kind: part.kind, group: part.group ?? -1, layer: part.layer, part, roles: t3Roles(part), planes: t3Planes(part.planes), dots: t3Dots(part.dots), unit };
+  run.role = Object.fromEntries(run.roles.map((role, j) => [role.name, j]));
+  if (part.kind === "prism") t3PreparePrism(run, part);
+  else if (part.kind === "hull") t3PrepareHull(run, part);
+  else if (part.kind === "round") t3PrepareRound(run, part, P, unit);
+  else if (part.kind === "ball") t3PrepareBall(run, part, P, unit);
+  else if (part.kind === "lathe") t3PrepareLathe(run, part, P, unit);
+  else if (part.kind === "tube") t3PrepareTube(run, part, data);
+  else if (part.kind === "item") {
+    run.version = 0;
+    run.itemBox = new Float64Array([1e9, 1e9, -1e9, -1e9]);
+    run.itemHull = new Float64Array(0);
+  } else if (part.kind === "fixed") {
+    run.anchor = part.spec.anchor;
+    run.home = part.spec.home;
+    run.box0 = part.spec.box;
+    run.hull0 = Float64Array.from(part.spec.hull);
+    run.F = part.spec.F ?? null;
+    run.ribs = part.details && part.details.ribs ? part.details.ribs : null;
+  }
+  run.slots = part.spec.slots ?? {};
+  run.cloud = t3Cloud(run, part);
+  run.axes = t3Axes(run, part);
+  const cn = run.cloud.length / 3;
+  run.centroid = [0, 0, 0];
+  for (let i = 0; i < cn; i++) for (let c = 0; c < 3; c++) run.centroid[c] += run.cloud[3 * i + c] / Math.max(1, cn);
+  return run;
+}
+
 function t3Prepare(data, { unit = 1 } = {}) {
   const P = data.P;
-  const runs = t3PartsOf(data).map((part, index) => {
-    const run = { index, name: part.name, kind: part.kind, group: part.group ?? -1, layer: part.layer, part, roles: t3Roles(part), planes: t3Planes(part.planes), dots: t3Dots(part.dots), unit };
-    run.role = Object.fromEntries(run.roles.map((role, j) => [role.name, j]));
-    if (part.kind === "prism") t3PreparePrism(run, part);
-    else if (part.kind === "hull") t3PrepareHull(run, part);
-    else if (part.kind === "round") t3PrepareRound(run, part, P, unit);
-    else if (part.kind === "ball") t3PrepareBall(run, part, P, unit);
-    else if (part.kind === "lathe") t3PrepareLathe(run, part, P, unit);
-    else if (part.kind === "tube") t3PrepareTube(run, part, data);
-    else if (part.kind === "item") {
-      run.version = 0;
-      run.itemBox = new Float64Array([1e9, 1e9, -1e9, -1e9]);
-      run.itemHull = new Float64Array(0);
-    } else if (part.kind === "fixed") {
-      run.anchor = part.spec.anchor;
-      run.home = part.spec.home;
-      run.box0 = part.spec.box;
-      run.hull0 = Float64Array.from(part.spec.hull);
-      run.F = part.spec.F ?? null;
-      run.ribs = part.details && part.details.ribs ? part.details.ribs : null;
-    }
-    run.slots = part.spec.slots ?? {};
-    run.cloud = t3Cloud(run, part);
-    run.axes = t3Axes(run, part);
-    const cn = run.cloud.length / 3;
-    run.centroid = [0, 0, 0];
-    for (let i = 0; i < cn; i++) for (let c = 0; c < 3; c++) run.centroid[c] += run.cloud[3 * i + c] / Math.max(1, cn);
-    return run;
-  });
+  const runs = t3PartsOf(data).map((part, index) => t3PrepareRun(data, part, index, unit));
   const layers = data.layers.map((layer, index) => {
     const parts = Int32Array.from(t3Ids(layer.parts));
     const local = new Map();
@@ -1017,7 +1024,7 @@ function t3Frame(run) {
   // r2-perf (kit-patches.md 37): every field the emitters add later is here from the start (null, 0 or false: what an
   // absent one read as), so every frame has one shape and the painter's and the order's loads of f.box, f.d, f.o, f.q
   // stay monomorphic (frames had grown arena, tm, fade, levels, sx, partial… in different orders)
-  return { d: new Array(count).fill(""), q: new Int32Array(count), w: new Float64Array(count).fill(-1), t: new Array(count).fill(""), o: new Float64Array(count).fill(1), box: new Float64Array(4), hull: new Float64Array(64), hullN: 0, cx: new Float64Array(count), cy: new Float64Array(count), quads: null, quadN: 0, arena: null, arenaN: 0, tm: null, sx: 0, sy: 0, partial: false, levels: 0, fade: null, shiftX: 0, shiftY: 0, quadList: null };
+  return { ver: 0, d: new Array(count).fill(""), q: new Int32Array(count), w: new Float64Array(count).fill(-1), t: new Array(count).fill(""), o: new Float64Array(count).fill(1), box: new Float64Array(4), hull: new Float64Array(64), hullN: 0, cx: new Float64Array(count), cy: new Float64Array(count), quads: null, quadN: 0, arena: null, arenaN: 0, tm: null, sx: 0, sy: 0, partial: false, levels: 0, fade: null, shiftX: 0, shiftY: 0, quadList: null };
 }
 
 const t3Buf = { a: new Float64Array(1024), b: new Float64Array(1024), c: new Float64Array(1024) };
@@ -3619,6 +3626,7 @@ function t3EmitHull(run, cam, f) {
 
 function t3Emit(run, cam, out) {
   const f = out ?? t3Frame(run);
+  f.ver++; // the painter draws an unchanged frame from what it kept
   if (t3Arena.on) {
     t3Arena.f = f;
     f.arenaN = 0;
@@ -4568,6 +4576,8 @@ function t3Mount(stage, data, { onHold = null, onFrame = null, follow = null, pa
   let itemDirty = false;
   let hidden = null; // hide(): 1 per run index the page knows no pixel of can show
   const parked = new Uint8Array(frames.length);
+  let renewed = null; // setUnit(): 1 per run prepared at another unit since it was last emitted
+  const preparedAt = new Map(); // unit -> its unit-dependent runs (a zoom out passes the steps the zoom in made)
   const emittedList = [];
   const shiftOn = Boolean(shift);
   const emitAt = shiftOn ? new Array(count) : null;
@@ -4647,12 +4657,13 @@ function t3Mount(stage, data, { onHold = null, onFrame = null, follow = null, pa
       }
       const back = parked[run.index] === 1;
       parked[run.index] = 0;
-      const changed = fresh || back || (g >= 0 ? !samePose(poses[g], lastPoses[g]) : false);
+      const renew = renewed !== null && renewed[run.index] === 1;
+      const changed = fresh || back || renew || (g >= 0 ? !samePose(poses[g], lastPoses[g]) : false);
       if (!changed) continue;
       const domRun = snapshotting || domLayer[run.layer];
       const cam = g >= 0 ? cams[g] : cams.world;
       const f = frames[run.index];
-      const base = shiftOn && !fresh && !back && !snapshotting ? emitAt[run.index] : null;
+      const base = shiftOn && !fresh && !back && !renew && !snapshotting ? emitAt[run.index] : null;
       if (base && sameView(base, cam)) {
         const dx = cam.ox - base.ox;
         const dy = cam.oy - base.oy;
@@ -4679,6 +4690,7 @@ function t3Mount(stage, data, { onHold = null, onFrame = null, follow = null, pa
       emitted++;
     }
     stats.shifted = shifted;
+    renewed = null;
     lastPoses = poses;
     lastElevation = cams.elevation; // f3-engine
     lastUnit = unit;
@@ -4843,8 +4855,17 @@ function t3Mount(stage, data, { onHold = null, onFrame = null, follow = null, pa
     },
     setUnit: (next) => {
       if (Math.abs(next - unit) < 1e-6) return null;
-      unit = next;
-      scene = t3Prepare(data, { unit });
+      // only the round kinds are prepared again and emitted: the whole scene, prepared and drawn twice at every quarter
+      // octave of a zoom, held the frame for 40-65 ms, a dozen times on the way into the cabin
+      if (!preparedAt.has(unit)) preparedAt.set(unit, scene.runs.filter(t3ByUnit));
+      let list = preparedAt.get(next);
+      if (!list) preparedAt.set(next, (list = preparedAt.get(unit).map((run) => t3PrepareRun(data, run.part, run.index, next))));
+      renewed ??= new Uint8Array(frames.length);
+      for (const run of list) {
+        scene.runs[run.index] = run;
+        renewed[run.index] = 1;
+      }
+      scene.unit = unit = lastUnit = next;
       return render();
     },
     angleAt,

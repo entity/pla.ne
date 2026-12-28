@@ -229,6 +229,11 @@ class GpContext {
     this.nv = 0;
     this.ib = new Uint32Array(3 * 65536);
     this.ni = 0;
+    // the last frame's batch, kept: a part that has not changed is copied out of it (runCopy)
+    this.pvbuf = new ArrayBuffer(16);
+    this.pvu = new Uint32Array(this.pvbuf);
+    this.pib = new Uint32Array(3);
+    this.gen = 1; // counts the batches kept
     // the frame's draws, in paint order: the geometry of the whole frame is uploaded once (submit()), then drawn by range
     this.cmds = [];
     this.from = 0; // the first index of the batch being built
@@ -272,6 +277,8 @@ class GpContext {
     this.depth = 1 - GP_DEPTH;
     this.cleared = false;
     this.pending = false;
+    this.fillKey = null; // the element being filled (earCached)
+    this.fillAt = 0;
   }
   // ---- state
   setTransform(a, b, c, d, e, f) {
@@ -706,6 +713,7 @@ class GpContext {
     let sense = 0;
     let mixed = false;
     let live = 0;
+    this.fillAt = 0;
     for (let s = 0; s < ns; s++) {
       const n = se[s] - ss[s];
       if (n < 3) continue;
@@ -822,7 +830,59 @@ class GpContext {
       return true;
     }
     this.stats.ears++;
-    return this.earClip(idx, m, base);
+    return this.earCached(idx, m, base);
+  }
+  // the ear clipping of an outline as it was found for the same element's outline before (fillKey, set by the caller):
+  // a turning flat outline is an affine image of itself, so its triangles still cut it. Checked, not assumed: they do
+  // exactly when every one still turns the outline's way (they share its edges, so together they are its area); else
+  // it is clipped afresh
+  earCached(idx, m, base) {
+    const key = this.fillKey;
+    if (!key) return this.earClip(idx, m, base);
+    const at = this.fillAt++;
+    const kept = key.ears ?? (key.ears = []);
+    const old = kept[at];
+    const n = 3 * (m - 2);
+    const { px, py } = this;
+    if (old && old.m === m) {
+      const t = old.t;
+      let area = 0;
+      for (let k = 0; k < m; k++) {
+        const j = k + 1 === m ? 0 : k + 1;
+        area += px[idx[k]] * py[idx[j]] - px[idx[j]] * py[idx[k]];
+      }
+      const s = area > 0 ? 1 : -1;
+      let sum = 0;
+      let good = true;
+      for (let k = 0; k < n; k += 3) {
+        const a = idx[t[k]];
+        const b = idx[t[k + 1]];
+        const c = idx[t[k + 2]];
+        const v = ((px[b] - px[a]) * (py[c] - py[a]) - (py[b] - py[a]) * (px[c] - px[a])) * s;
+        if (!(v > 1e-9)) {
+          good = false;
+          break;
+        }
+        sum += v;
+      }
+      if (good && Math.abs(sum - area * s) <= 1e-6 * sum) {
+        this.room(0, n);
+        const ib = this.ib;
+        let ni = this.ni;
+        for (let k = 0; k < n; k++) ib[ni++] = base + t[k];
+        this.ni = ni;
+        return true;
+      }
+    }
+    const ni0 = this.ni;
+    const ok = this.earClip(idx, m, base);
+    // (collinear points dropped: fewer triangles, not kept)
+    if (ok && this.ni - ni0 === n) {
+      const t = old && old.m === m ? old.t : new Uint16Array(n);
+      for (let k = 0; k < n; k++) t[k] = this.ib[ni0 + k] - base;
+      kept[at] = { m, t };
+    } else kept[at] = null;
+    return ok;
   }
   earClip(idx, m, base) {
     const { px, py } = this;
@@ -1200,6 +1260,29 @@ class GpContext {
           this.t3(a, c, d);
         }
       }
+      return;
+    }
+    if (m === 2 && !closed && cap !== "round") {
+      // one segment (most of the seams and ribs): its quad, with no joins to look for
+      const dx = X[1] - X[0];
+      const dy = Y[1] - Y[0];
+      const l = Math.sqrt(dx * dx + dy * dy);
+      const ux = dx / l;
+      const uy = dy / l;
+      const e = cap === "square" ? ext : 0;
+      const nx = -uy * hw;
+      const ny = ux * hw;
+      const x0 = X[0] - ux * e;
+      const y0 = Y[0] - uy * e;
+      const x1 = X[1] + ux * e;
+      const y1 = Y[1] + uy * e;
+      this.room(4, 6);
+      const p = this.pv(x0 + nx, y0 + ny);
+      const q = this.pv(x0 - nx, y0 - ny);
+      const r = this.pv(x1 - nx, y1 - ny);
+      const t = this.pv(x1 + nx, y1 + ny);
+      this.t3(p, q, r);
+      this.t3(p, r, t);
       return;
     }
     const segs = closed ? m : m - 1;
@@ -1675,6 +1758,63 @@ class GpContext {
     this.cmds.push({ kind: 0, start: this.from, mid: this.ni, end: this.ni, blend: this.blendMode, scissor: this.scissor });
     this.from = this.ni;
   }
+  // a part's drawing between runStart and runEnd is one range of the batch, unless it cut the batch (a stencil fill, a
+  // blend mode, text). runEnd gives the range; the next frame's runCopy appends it from the kept batch, moved to its new
+  // place in the vertex list and the depth order, in place of drawing the part again
+  runStart() {
+    this.rg = this.gen;
+    this.rc = this.cmds.length;
+    this.rv = this.nv;
+    this.ri = this.ni;
+    this.rz = this.depth;
+    this.rb = this.blendMode;
+  }
+  runEnd(out) {
+    if (this.rg !== this.gen || this.rc !== this.cmds.length || this.rb !== "source-over" || this.blendMode !== "source-over" || this.depth > this.rz) {
+      out.gen = 0;
+      return;
+    }
+    out.gen = this.gen;
+    out.v = this.rv;
+    out.nv = this.nv - this.rv;
+    out.i = this.ri;
+    out.ni = this.ni - this.ri;
+    out.z = this.rz;
+    out.dz = this.rz - this.depth;
+  }
+  runCopy(r) {
+    if (r.gen !== this.gen - 1 || this.lost || this.depth - r.dz < -0.99) return false;
+    this.begin();
+    if (this.globalCompositeOperation !== this.blendMode) this.mode();
+    if (this.blendMode !== "source-over") return false;
+    const { nv, ni } = r;
+    const v = this.nv;
+    const i = this.ni;
+    const z = this.depth;
+    if (nv) {
+      this.room(nv, ni);
+      this.vu.set(this.pvu.subarray(4 * r.v, 4 * (r.v + nv)), 4 * v);
+      if (z !== r.z) {
+        // the depth as whole steps from the part's first, so no rounding builds up over the frames
+        const vf = this.vf;
+        const z0 = r.z;
+        for (let k = 4 * v + 2, end = 4 * (v + nv); k < end; k += 4) vf[k] = z - Math.round((z0 - vf[k]) / GP_DEPTH) * GP_DEPTH;
+      }
+      const ib = this.ib;
+      const pib = this.pib;
+      const by = v - r.v;
+      if (by === 0) ib.set(pib.subarray(r.i, r.i + ni), i);
+      else for (let k = 0, from = r.i; k < ni; k++) ib[i + k] = pib[from + k] + by;
+      this.nv = v + nv;
+      this.ni = i + ni;
+    }
+    this.depth = z - r.dz;
+    r.gen = this.gen;
+    r.v = v;
+    r.i = i;
+    r.z = z;
+    return true;
+  }
   // upload everything recorded in one piece and draw it in order (an upload per batch was about 280 a frame, 6 MB)
   submit() {
     this.flush();
@@ -1701,6 +1841,18 @@ class GpContext {
       }
       this.blendMode = blendMode;
       this.scissor = scissor;
+      // keep this batch for the next frame (not a repaint of a few rects: the whole frame before it stays the kept one)
+      if (cmds.some((c) => c.scissor === null)) {
+        const { vbuf, vu, ib } = this;
+        this.vbuf = this.pvbuf;
+        this.vf = new Float32Array(this.vbuf);
+        this.vu = this.pvu;
+        this.ib = this.pib;
+        this.pvbuf = vbuf;
+        this.pvu = vu;
+        this.pib = ib;
+        this.gen++;
+      }
     }
     cmds.length = 0;
     this.nv = 0;

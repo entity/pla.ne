@@ -903,6 +903,7 @@ function cpMountWith(stage, controller, { keepSvg = false, vary = null, only = n
     ramp: op.type === "face" ? op.ramp : null,
     rampKey: op.type === "face" ? op.rampKey : null,
     last: null,
+    ears: null, // the GL painter's triangles of the outline (earCached)
     text: op.text ?? "",
     x: op.x ?? 0,
     y: op.y ?? 0,
@@ -930,8 +931,43 @@ function cpMountWith(stage, controller, { keepSvg = false, vary = null, only = n
     }
   };
   for (let i = 0; i < programs.length; i++) spinOf(i);
+  // what a part was last drawn from, by run index: the GL painter copies it from the last frame while nothing it reads has
+  // changed (its frame, the view, the tints, its vary alphas and its hubs' turns). Null: a part drawn each time
+  const kept = [];
+  let viewVer = 0;
+  let viewWas = "";
+  const keepOf = (index, ops) => {
+    const plain = ops.every((op) => op.kind !== 3 && op.kind !== 4 && op.kind !== 5);
+    const varies = [...new Set(ops.flatMap((op) => op.varies ?? []))];
+    const spun = [...new Set(ops.flatMap((op) => (op.chain ?? []).map((link) => link.spin).filter(Boolean)))];
+    return { ops, plain, varies, was: new Float64Array(varies.length).fill(NaN), spun, turns: spun.map(() => undefined), ver: -1, view: -1, sx: 0, sy: 0, gen: 0, v: 0, nv: 0, i: 0, ni: 0, z: 0, dz: 0 };
+  };
+  /** True while the part draws as it last did; notes what it reads now. */
+  const asBefore = (k, f) => {
+    let same = k.ver === f.ver && k.view === viewVer && k.sx === f.sx && k.sy === f.sy;
+    k.ver = f.ver;
+    k.view = viewVer;
+    k.sx = f.sx;
+    k.sy = f.sy;
+    for (let i = 0; i < k.varies.length; i++) {
+      const a = k.varies[i]();
+      if (a !== k.was[i]) {
+        k.was[i] = a;
+        same = false;
+      }
+    }
+    for (let i = 0; i < k.spun.length; i++) {
+      const t = spins.get(k.spun[i]);
+      if (t !== k.turns[i]) {
+        k.turns[i] = t;
+        same = false;
+      }
+    }
+    return same;
+  };
   const paintLayer = (layer, frames, rect = null) => {
     const ctx = layer.ctx;
+    const keeps = rect === null && typeof ctx.runCopy === "function" && !ctx.teeCanvas;
     // r2-perf (kit-patches.md 34): the transform last set, so a setTransform to the same matrix (the ops of one plane,
     // one after another) is not issued again; NaN forces the next one (after an effect or the mask, which set their own)
     let t0 = NaN;
@@ -969,6 +1005,13 @@ function cpMountWith(stage, controller, { keepSvg = false, vary = null, only = n
       return;
     }
     const unitLine = 1 / cssPerUnit;
+    if (keeps) {
+      const now = `${b0}|${b3}|${b4}|${b5}|${unitLine}|${growOn}|${tintP}|${tintRgb}`;
+      if (now !== viewWas) {
+        viewWas = now;
+        viewVer++;
+      }
+    }
     const seen = { x0: -b4 / b0 - 4, y0: -b5 / b3 - 4, x1: (layer.canvas.width - b4) / b0 + 4, y1: (layer.canvas.height - b5) / b3 + 4 };
     let curFill = null;
     let curStroke = null;
@@ -996,6 +1039,14 @@ function cpMountWith(stage, controller, { keepSvg = false, vary = null, only = n
       // r2-perf (kit-patches.md 36): a run the controller emitted in part (outside the canvas when it was set) is
       // emitted in full now, before it is drawn
       if (f.partial === true) controller.complete(index);
+      let keep = null;
+      if (keeps && only === null) {
+        keep = kept[index];
+        if (keep === undefined || keep.ops !== ops) keep = kept[index] = keepOf(index, ops);
+        if (!keep.plain) keep = null;
+        else if (asBefore(keep, f) && ctx.runCopy(keep)) return;
+        else ctx.runStart();
+      }
       const bx = b4 + b0 * (f.sx || 0);
       const by = b5 + b3 * (f.sy || 0);
       if (bx !== curBx || by !== curBy) {
@@ -1154,9 +1205,11 @@ function cpMountWith(stage, controller, { keepSvg = false, vary = null, only = n
             ctx.fillStyle = fill;
             curFill = fill;
           }
+          ctx.fillKey = op; // the GL painter keeps the outline's triangles by it
           if (kind === 5) ctx.globalCompositeOperation = "screen"; // fu/f3-lights
           if (drawPath !== null) op.evenodd ? ctx.fill(drawPath, "evenodd") : ctx.fill(drawPath);
           else op.evenodd ? ctx.fill("evenodd") : ctx.fill();
+          ctx.fillKey = null;
           if (kind === 5) ctx.globalCompositeOperation = "source-over"; // fu/f3-lights
         }
         if (grow) {
@@ -1197,6 +1250,7 @@ function cpMountWith(stage, controller, { keepSvg = false, vary = null, only = n
           else ctx.stroke();
         }
       }
+      if (keep !== null) ctx.runEnd(keep);
         };
     if (below) {
       for (let at = 0; at < order.length; at++) if (below(order[at])) drawRun(order[at]);

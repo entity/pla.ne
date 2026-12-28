@@ -116,7 +116,17 @@ const gearSealed = () => {
   const g = sim.state.gear;
   return g.stage === "up" && !g.leg && !g.body && !g.doors && pv.cabin <= 0.4 && !inspect && !transit && !pv.gearShow && !(pv.deckPlan > 0);
 };
-let tickPitch = NaN; // the last tick's pitch: at rest again, a held-back remainder is drawn
+// a channel's creep is drawn once it adds up to a fifth of a device pixel, or as it stops: the long climb trims the nose
+// by about a thousandth of a degree a frame, and the cutaway eases home over many seconds, and each such step solved
+// and painted the airframe again. `reach`: the most viewBox units one unit of the channel moves anything
+const creep = {};
+function heldChannel(name, value, reach) {
+  const c = (creep[name] ??= { drawn: value, last: NaN });
+  const px = Math.abs(value - c.drawn) * reach * ((stageWidth ?? VB.w) / VB.w) * (pv.zoom || 1) * (window.devicePixelRatio || 1);
+  if (px >= 0.2 || value === c.last || still.matches) c.drawn = value;
+  c.last = value;
+  return c.drawn;
+}
 let lastValues = null;
 let airMoved = true;
 const controller = await (TURN.mountAsync ?? TURN.mount)(stage, DATA.turn, { // fu/perf: two tasks (review r1) fu/perf end
@@ -2530,6 +2540,8 @@ function tick(now) {
   pv.first = pv.glShare;
   // 4. channels, 5. follow and set (adaptive half rate above 14 ms)
   const ch = F.channelsOf(sim.state, pv);
+  ch.pitch = heldChannel("pitch", ch.pitch, 7); // 400 units from the pivot to the nose
+  ch.cabin = heldChannel("cabin", ch.cabin, 170); // the steepest crown: 60 units over 0.55, eased
   A3.ch = ch;
   A3.state = sim.state;
   const values = follow(ch);
@@ -2565,23 +2577,7 @@ function tick(now) {
     controller.hide(sealed ? stowedRuns : null);
     toolTurn = true; // drawn now, whatever moved
   }
-  // the long climb trims the nose by about a thousandth of a degree a frame, and the canopy eases down its last
-  // millimetres: while nothing else moves, the airframe is solved and painted again once that adds up to a fifth of a
-  // device pixel (it was every frame, for 10 s)
-  let held = false;
-  if (changed && lastValues !== null && !toolTurn && !calm && !drag && !inspect && values.pitch !== tickPitch && env.detail.x === lastDetail) {
-    let far = Math.abs(values.pitch - lastValues.pitch) * 7; // viewBox units at the nose (400 from the pivot)
-    for (const key in values) {
-      if (key === "pitch") continue;
-      const a = values[key];
-      const b = lastValues[key];
-      if (typeof a === "number") far += key === "cut.fd" ? Math.abs(a - b) : Math.abs(a - b) > 1e-6 ? Infinity : 0;
-      else if (!samePose(a, b)) far = Infinity;
-    }
-    held = far * ((stageWidth ?? VB.w) / VB.w) * (pv.zoom || 1) * (window.devicePixelRatio || 1) < 0.2;
-  }
-  tickPitch = values.pitch;
-  if ((changed || toolTurn) && !held && (!half || frameIndex % 2 === 0)) {
+  if ((changed || toolTurn) && (!half || frameIndex % 2 === 0)) {
     setRan = true;
     own = true;
     const t0 = performance.now();
@@ -2608,7 +2604,7 @@ function tick(now) {
   // time, and the airframe canvas is not repainted for a view or vary-alpha change alone (it was: 48 ms of a 56 ms
   // skipped frame on the throttled phone repainted the held pose half a pixel lower); those repaint on the next frame.
   // The canvas, the SVG layers and GL keep one view; GL's own effects (lights, exhaust) and the deck run every frame
-  const skipped = changed && !held && half && !setRan;
+  const skipped = changed && half && !setRan;
   viewDt += dt;
   // f3-perf end
   // Inspect: the view follows its centre each frame
