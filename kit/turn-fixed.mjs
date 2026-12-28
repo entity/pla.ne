@@ -4566,6 +4566,8 @@ function t3Mount(stage, data, { onHold = null, onFrame = null, follow = null, pa
   let moved = 0;
   let snapshotNext = false;
   let itemDirty = false;
+  let hidden = null; // hide(): 1 per run index the page knows no pixel of can show
+  const parked = new Uint8Array(frames.length);
   const emittedList = [];
   const shiftOn = Boolean(shift);
   const emitAt = shiftOn ? new Array(count) : null;
@@ -4629,12 +4631,28 @@ function t3Mount(stage, data, { onHold = null, onFrame = null, follow = null, pa
     let shifted = 0;
     for (const run of scene.runs) {
       const g = run.group;
-      const changed = fresh || (g >= 0 ? !samePose(poses[g], lastPoses[g]) : false);
+      // a run the page holds hidden (hide(), sealed inside the airframe) is not solved: an empty frame overlaps nothing,
+      // so the order, the painter, the picking and the GL mask all pass over it. It is emitted afresh when it returns
+      if (hidden !== null && hidden[run.index] === 1 && !snapshotting) {
+        if (parked[run.index] === 1) continue;
+        parked[run.index] = 1;
+        const f = frames[run.index];
+        f.box[0] = f.box[1] = 1e9;
+        f.box[2] = f.box[3] = -1e9;
+        f.hullN = 0;
+        f.quadN = 0;
+        emittedList.push(run.index);
+        emitted++;
+        continue;
+      }
+      const back = parked[run.index] === 1;
+      parked[run.index] = 0;
+      const changed = fresh || back || (g >= 0 ? !samePose(poses[g], lastPoses[g]) : false);
       if (!changed) continue;
       const domRun = snapshotting || domLayer[run.layer];
       const cam = g >= 0 ? cams[g] : cams.world;
       const f = frames[run.index];
-      const base = shiftOn && !fresh && !snapshotting ? emitAt[run.index] : null;
+      const base = shiftOn && !fresh && !back && !snapshotting ? emitAt[run.index] : null;
       if (base && sameView(base, cam)) {
         const dx = cam.ox - base.ox;
         const dy = cam.oy - base.oy;
@@ -4817,6 +4835,11 @@ function t3Mount(stage, data, { onHold = null, onFrame = null, follow = null, pa
       t3Arena.f = null;
       t3State.detail = 1;
       return true;
+    },
+    // leave these runs (a Uint8Array by run index, or null for none) out of the next set() on; the caller answers for their
+    // being out of sight. Canvas layers only: an SVG layer's elements would stay as they were last written
+    hide: (mask) => {
+      hidden = numeric ? mask : null;
     },
     setUnit: (next) => {
       if (Math.abs(next - unit) < 1e-6) return null;

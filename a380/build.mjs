@@ -721,7 +721,7 @@ const liveLayer = (name, opts) => {
   payload[name] = full.slice(open, -"</svg>".length);
   return full.slice(0, open) + "</svg>";
 };
-const stageHtml = `<div class="iso-stage iso-turn a3-stage" tabindex="0" role="slider" aria-label="Airbus A380-800 on a turntable" aria-roledescription="turntable" aria-valuemin="0" aria-valuemax="359" aria-valuenow="0" aria-valuetext="Turntable 0°" aria-describedby="a3-desc">${sizer}${backSvg}${liveLayer("deck", VIEWBOX_OPTS())}${canvasOf("runway")}${canvasOf("ground")}${liveLayer("airframe", { ...VIEWBOX_OPTS(), bare: PAINTER === "canvas" })}${canvasOf("air")}</div><p id="a3-desc" class="a3-sr">${esc(DESC)}</p>`;
+const stageHtml = `<div class="iso-stage iso-turn a3-stage" data-booting tabindex="0" role="slider" aria-label="Airbus A380-800 on a turntable" aria-roledescription="turntable" aria-valuemin="0" aria-valuemax="359" aria-valuenow="0" aria-valuetext="Turntable 0°" aria-describedby="a3-desc">${sizer}${backSvg}${liveLayer("deck", VIEWBOX_OPTS())}${canvasOf("runway")}${canvasOf("ground")}${liveLayer("airframe", { ...VIEWBOX_OPTS(), bare: PAINTER === "canvas" })}${canvasOf("air")}</div><p id="a3-desc" class="a3-sr">${esc(DESC)}</p>`;
 function VIEWBOX_OPTS() {
   return { width: VIEWBOX[0], height: VIEWBOX[1] };
 }

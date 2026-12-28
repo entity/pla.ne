@@ -13,6 +13,8 @@
 }
 .a3-stage{outline:none;cursor:grab;touch-action:pan-y;-webkit-user-select:none;user-select:none}
 .a3-stage:active{cursor:grabbing}
+/* the platter and the shadow wait for the aircraft: live.js drops the attribute with the first painted frame */
+.a3-stage[data-booting]>:is(.a3-back,[data-live="deck"]){opacity:0}
 .a3-stage.a3-zoomed{overflow:hidden}
 .a3-stage:focus-visible{box-shadow:0 0 0 1px color-mix(in srgb,var(--anatomy-mid) 45%,transparent);border-radius:3px}
 .a3-sizer{display:block;width:100%;height:auto;visibility:hidden}

@@ -107,6 +107,16 @@ let ema = 0;
 let cabDim = null; // --a3-cab-dim: the theme's (a theme switch remounts), read once: a read after the dimmer's writes forced a style pass
 let half = false;
 let frameIndex = 0;
+// the landing gear's legs, wheels and stays: stowed behind shut doors they are inside the airframe from every bearing
+// (tools/stowvis.mjs, whose names these are) while the main deck's crown is down
+// (cut.md, cabin 0.4), so the controller leaves them out
+let stowedRuns = null;
+let gearHidden = false;
+const gearSealed = () => {
+  const g = sim.state.gear;
+  return g.stage === "up" && !g.leg && !g.body && !g.doors && pv.cabin <= 0.4 && !inspect && !transit && !pv.gearShow && !(pv.deckPlan > 0);
+};
+let tickPitch = NaN; // the last tick's pitch: at rest again, a held-back remainder is drawn
 let lastValues = null;
 let airMoved = true;
 const controller = await (TURN.mountAsync ?? TURN.mount)(stage, DATA.turn, { // fu/perf: two tasks (review r1) fu/perf end
@@ -2544,7 +2554,34 @@ function tick(now) {
   const changed = env.detail.x !== lastDetail || !lastValues || Object.keys(values).some((key) => (typeof values[key] === "number" ? Math.abs(values[key] - lastValues[key]) > 1e-6 : !samePose(values[key], lastValues[key]))); // fu/perf end
   frameIndex++;
   let setRan = false;
-  if (changed && (!half || frameIndex % 2 === 0)) {
+  const sealed = Boolean(controller.hide) && gearSealed();
+  if (sealed !== gearHidden) {
+    gearHidden = sealed;
+    if (sealed && !stowedRuns) {
+      const runs = controller.scene().runs;
+      stowedRuns = new Uint8Array(runs.length);
+      for (const run of runs) if (/^(nlg|wlg|blg)\./.test(run.name) && !/door|fairing|keel/.test(run.name)) stowedRuns[run.index] = 1;
+    }
+    controller.hide(sealed ? stowedRuns : null);
+    toolTurn = true; // drawn now, whatever moved
+  }
+  // the long climb trims the nose by about a thousandth of a degree a frame, and the canopy eases down its last
+  // millimetres: while nothing else moves, the airframe is solved and painted again once that adds up to a fifth of a
+  // device pixel (it was every frame, for 10 s)
+  let held = false;
+  if (changed && lastValues !== null && !toolTurn && !calm && !drag && !inspect && values.pitch !== tickPitch && env.detail.x === lastDetail) {
+    let far = Math.abs(values.pitch - lastValues.pitch) * 7; // viewBox units at the nose (400 from the pivot)
+    for (const key in values) {
+      if (key === "pitch") continue;
+      const a = values[key];
+      const b = lastValues[key];
+      if (typeof a === "number") far += key === "cut.fd" ? Math.abs(a - b) : Math.abs(a - b) > 1e-6 ? Infinity : 0;
+      else if (!samePose(a, b)) far = Infinity;
+    }
+    held = far * ((stageWidth ?? VB.w) / VB.w) * (pv.zoom || 1) * (window.devicePixelRatio || 1) < 0.2;
+  }
+  tickPitch = values.pitch;
+  if ((changed || toolTurn) && !held && (!half || frameIndex % 2 === 0)) {
     setRan = true;
     own = true;
     const t0 = performance.now();
@@ -2571,7 +2608,7 @@ function tick(now) {
   // time, and the airframe canvas is not repainted for a view or vary-alpha change alone (it was: 48 ms of a 56 ms
   // skipped frame on the throttled phone repainted the held pose half a pixel lower); those repaint on the next frame.
   // The canvas, the SVG layers and GL keep one view; GL's own effects (lights, exhaust) and the deck run every frame
-  const skipped = changed && half && !setRan;
+  const skipped = changed && !held && half && !setRan;
   viewDt += dt;
   // f3-perf end
   // Inspect: the view follows its centre each frame
@@ -2740,6 +2777,7 @@ function tick(now) {
   const animating = moving || paintOwed || restoring || glFading || (!calm && quietFrames < 20); // f3-perf: paintOwed
   if (visible && animating) frame = requestAnimationFrame(tick);
   else last = 0; // the next wake starts with a fresh dt, not the time spent asleep
+  if (painted && stage.hasAttribute("data-booting")) stage.removeAttribute("data-booting");
   void lastBearingT;
   void modelChanged;
 }
