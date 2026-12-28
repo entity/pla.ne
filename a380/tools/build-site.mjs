@@ -401,8 +401,8 @@ const bar = () =>
 // the page's module script: boots the picked theme, then wires the switch. A switch (or, on System, a change of the
 // system's scheme while the page is open) loads the other theme (prefetched at idle after first light), takes the
 // figure's state (A3.snapshot: phase and model, bearing, Inspect, cutaway, doors, pause, the tour, the reader's
-// settings), stops the figure, and boots the other theme in a fresh copy of the figure's markup with that state. The
-// stopped figure's last frame stays over the new one until the new one has drawn its first frame. Its ids are renamed
+// settings) and boots the other theme in a fresh copy of the figure's markup with that state. The old figure runs on over
+// the new one until the new one is ready, hands its state over and goes. Its ids are renamed
 // so the new figure's markup resolves its own; the page keeps the old theme's colours meanwhile (body data-theme off,
 // its custom properties pinned), so neither figure takes the other's theme rules
 const BOOT = `const S = window.__a3site;
@@ -473,7 +473,8 @@ const freeze = (oldHost) => {
           } else if ((a.localName === "href") && v[0] === "#" && ids.has(v.slice(1))) a.value = \`#\${ids.get(v.slice(1))}\`;
         }
   }
-  for (const e of figure.querySelectorAll("[id]")) e.removeAttribute("id");
+  // (not the SVG ids renamed above: without them the deck lost its clip, and its runway ran out over the platter's rim)
+  for (const e of figure.querySelectorAll("[id]")) if (!e.closest("svg")) e.removeAttribute("id");
   const main = oldHost.parentElement;
   if (getComputedStyle(main).position === "static") main.style.position = "relative";
   const box = figure.getBoundingClientRect();
@@ -498,8 +499,8 @@ async function apply(announce) {
     if (want() === t) {
       const old = fig;
       const oldHost = host;
-      const carry = old.snapshot();
-      old.stop();
+      // the old figure keeps running until the new one is ready to show: its state is taken then, and it stops
+      const carry = { peek: () => old.snapshot(), take: () => { const C = old.snapshot(); old.stop(); return C; } };
       const unpin = pinPage();
       freeze(oldHost);
       const fresh = template.cloneNode(true);
@@ -507,14 +508,15 @@ async function apply(announce) {
       oldHost.before(fresh);
       host = fresh;
       try {
-        fig = window.__a380Figure = await RT.boot(theme, carry);
+        fig = window.__a380Figure = await RT.boot(theme, carry, fresh);
         current = t;
       } finally {
         document.body.setAttribute("data-theme", t);
         unpin();
         setMeta(t);
+        old.stop();
         oldHost.remove();
-        old.release();
+        setTimeout(() => old.release(), 300); // (its contexts' release is not the new figure's first frames')
       }
       if (announce && said) said.textContent = \`\${t === "light" ? "Light" : "Dark"} theme\${S.pref === "system" ? " (system)" : ""}\`;
     }
@@ -545,11 +547,12 @@ syncRadios();
 // the other theme at idle after first light (the GL programs compiled, the cross-fade done), so a switch is near-instant
 const other = () => (current === "light" ? "dark" : "light");
 const idle = window.requestIdleCallback ?? ((fn) => setTimeout(fn, 200));
+// (a deadline: the running figure leaves no idle time, so the files were fetched at the first switch, which waited)
 const prefetch = () =>
   idle(() => {
     import(new URL(ASSETS[other()].js, document.baseURI).href).catch(() => {});
     payloadText(other()).catch(() => {});
-  });
+  }, { timeout: 1500 });
 (function wait(n) {
   const A = window.__a380;
   const g = A && A.glInfo;

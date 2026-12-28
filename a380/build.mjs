@@ -840,7 +840,25 @@ const install = `await (async () => {
   if (p.deck === undefined && p.airframe === undefined) return;
   for (const name of ["deck", "airframe"]) {
     const svg = document.querySelector(\`svg[data-live="\${name}"]\`);
-    if (svg && p[name] !== undefined) svg.innerHTML = p[name];
+    if (svg && p[name] !== undefined) {
+      // under a running figure (a theme switch) the parts go in a few at a time: their first style pass is 50 ms
+      const parts = typeof A3RT_CARRY !== "undefined" && A3RT_CARRY && name === "airframe";
+      if (!parts) svg.innerHTML = p[name];
+      else {
+        svg.style.opacity = "0";
+        const held = svg.cloneNode(false);
+        held.innerHTML = p[name];
+        const list = held.querySelector(".iso-parts") ?? held;
+        const kids = [...list.children];
+        list.replaceChildren();
+        svg.append(...held.childNodes);
+        const into = list === held ? svg : list;
+        for (let at = 0; at < kids.length; at += 120) {
+          into.append(...kids.slice(at, at + 120));
+          await new Promise((done) => requestAnimationFrame(() => setTimeout(done, 0)));
+        }
+      }
+    }
     // (follow-up r1: the bare airframe markup is only the canvas painter's source; it is not shown before the painter
     // replaces it. Opacity, not visibility: the painter's compile reads the parts' computed styles)
     if (svg && name === "airframe") svg.style.opacity = "0";
@@ -863,7 +881,7 @@ const shell = readFileSync(join(HERE, "runtime-shell.js"), "utf8");
 if (shell.split("/*@BODY@*/").length !== 2) throw new Error("build: runtime-shell.js must hold one /*@BODY@*/ marker");
 const docOn = body.split("document.addEventListener(").length - 1;
 if (!docOn) throw new Error("build: no document.addEventListener( in the page body (runtime-shell.js tracks them as A3RT_docOn)");
-const runtime = shell.replace("/*@BODY@*/", () => body.replaceAll("document.addEventListener(", "A3RT_docOn("));
+const runtime = shell.replace("/*@BODY@*/", () => body.replaceAll("document.addEventListener(", "A3RT_docOn(").replaceAll("document.querySelector(", "A3RT_find(").replaceAll("document.querySelectorAll(", "A3RT_findAll("));
 // the page script's sections, each between markers (a380/tools/build-site.mjs splits the page there): the runtime, the
 // theme and the standalone page's boot (the payload inflated from the page, then boot())
 const section = (name, text) => `/*@a3:${name}@*/\n${text}\n/*@a3:${name}:end@*/`;

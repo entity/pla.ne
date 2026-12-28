@@ -169,9 +169,12 @@ own = false;
 const glInfo = A3GL.init({ stage, controller, data: DATA.gl, light: LIGHT });
 A3.glInfo = glInfo;
 // a restored WebGL context (gl/harness.js rebuilt its programs): redraw from the current pose
+// (the programs can be ready while the mount still yields, before the loop's own variables exist: the throw ended the
+// harness's polling, and the first tick draws from them anyway)
+let loopMade = false;
 A3GL.onRestore = () => {
   airMoved = true;
-  wake();
+  if (loopMade) wake();
 };
 if (glInfo && glInfo.renderer) console.info(`a380 gl: ${glInfo.ok ? "on" : "fallback"} · ${glInfo.renderer} · uniforms ${glInfo.need}/${glInfo.max} · compile ${glInfo.compileMs} ms`);
 // fu/lights: the mount in three tasks, not one of about 465 ms (follow-up item 34: no task over 300 ms at mount). The
@@ -198,8 +201,10 @@ const GL_DEFAULT = true; // the GL painter by default (?painter=canvas forces th
 const GL_PAINTER = typeof GLPAINT !== "undefined" && (GL_QUERY !== null && GL_QUERY.get("painter") === "gl" || (GL_DEFAULT && (GL_QUERY === null || GL_QUERY.get("painter") !== "canvas")));
 const GL_OPTIONS = GL_PAINTER && GL_QUERY !== null ? { tee: GL_QUERY.get("tee") === "1", samples: Number(GL_QUERY.get("samples") ?? 4) } : {};
 // f3-painter end
-if (DATA.painter === "canvas" && typeof CANVAS2D !== "undefined") canvas = await (GL_PAINTER ? GLPAINT.mountAsync : CANVAS2D.mountAsync ?? CANVAS2D.mount)(stage, controller, { only: ["airframe"], vary: varyMap, effects: Object.keys(A3.effects).length ? A3.effects : null, maxRatio: 2, ...GL_OPTIONS }); // fu/perf: the compile in tasks of 40 parts (review r1) fu/perf end
+if (DATA.painter === "canvas" && typeof CANVAS2D !== "undefined") canvas = await (GL_PAINTER ? GLPAINT.mountAsync : CANVAS2D.mountAsync ?? CANVAS2D.mount)(stage, controller, { only: ["airframe"], chunk: typeof A3RT_CARRY !== "undefined" && A3RT_CARRY ? 20 : 40, vary: varyMap, effects: Object.keys(A3.effects).length ? A3.effects : null, maxRatio: 2, ...GL_OPTIONS }); // fu/perf: the compile in tasks of 40 parts (review r1) fu/perf end
 A3.canvas = canvas;
+// under a running figure (a theme switch) the rest of the mount is a task of its own
+if (typeof A3RT_CARRY !== "undefined" && A3RT_CARRY) await new Promise((done) => requestAnimationFrame(() => setTimeout(done, 0)));
 const varyEls = {};
 const POOL_VARY = /^a3-m8-(pool|bpool|spool)/; // merge r2: the fallback light pools (see the vary writer)
 const refreshVaryEls = () => {
@@ -1524,7 +1529,7 @@ figureEl.addEventListener("keyup", onFigureKeyUp);
 // or the root, never an input, a link or another widget), only while the figure is on screen, and not Home (the page's
 // own scroll-to-top). A page with more than one figure keeps the figure-scoped listener alone; a host page can turn
 // this off with <html data-a3-keys="figure">
-const pageKeys = () => document.querySelectorAll(".a3-stage").length === 1 && document.documentElement.dataset.a3Keys !== "figure";
+const pageKeys = () => stage.ownerDocument.querySelectorAll(".a3-stage").length === 1 && document.documentElement.dataset.a3Keys !== "figure";
 const aimedAtPage = (e) => (e.target === document.body || e.target === document.documentElement) && e.key !== "Home";
 const figureOnScreen = () => {
   const r = figureEl.getBoundingClientRect();
@@ -2002,7 +2007,8 @@ function transitTurn(dt) {
   pv.turn = T.turn0 + (T.turn1 - T.turn0) * smootherStep(u);
   if (T.t >= T.dOut + T.dTurn + T.dIn) {
     pv.turn = T.turn1;
-    transit = null;
+    if (inspect) T.done = true; // applyView lands on the view, then drops the transit
+    else transit = null;
   }
 }
 /** The transit's zoom and centre now: [zoom, cx, cy]. */
@@ -2231,6 +2237,9 @@ function applyView(dt, calm) {
     env.cx.x = x;
     env.cy.x = y;
     env.zoom.v = env.cx.v = env.cy.v = 0;
+    // the path's own last point is drawn: dropped a tick earlier, a long frame near the end left what remained of the zoom
+    // to the view's spring, which took 3 s over it (a 0.85 s zoom)
+    if (transit.done) transit = null;
   } else {
     settle(env.zoom, zoom, dt, 0.6, calm);
     settle(env.cx, cx, dt, 0.6, calm);
@@ -2300,8 +2309,10 @@ let lastPaintView = null;
 let lastBearingT = 0;
 let lastFadeKey = ""; // which fade classes hold their parts under half (picking): a change re-picks under the pointer
 let modelChanged = true;
+loopMade = true;
+let warming = typeof A3RT_CARRY !== "undefined" && Boolean(A3RT_CARRY && A3RT_CARRY.take); // a theme switch's figure, built and warmed under the one it replaces: its loop waits
 function wake() {
-  if (!frame && visible) frame = requestAnimationFrame(tick);
+  if (!frame && visible && !warming) frame = requestAnimationFrame(tick);
 }
 function tick(now) {
   frame = 0;
@@ -2771,7 +2782,7 @@ function tick(now) {
   // envelopes no longer keep a paused page awake, see gl/passes.js animating)
   const glFading = env.glShare.x !== (A3GL.ok ? 1 : 0);
   const animating = moving || paintOwed || restoring || glFading || (!calm && quietFrames < 20); // f3-perf: paintOwed
-  if (visible && animating) frame = requestAnimationFrame(tick);
+  if (visible && animating && !warming) frame = requestAnimationFrame(tick);
   else last = 0; // the next wake starts with a fresh dt, not the time spent asleep
   if (painted && stage.hasAttribute("data-booting")) stage.removeAttribute("data-booting");
   void lastBearingT;
@@ -2792,7 +2803,8 @@ still.addEventListener("change", () => {
 // data, and its restore in the remounted figure of the other theme. Carried: the model and its overrides, the page
 // values and springs (zoom, centre, cutaway, lights), the rewind history, the tour, the pause, a seek, the reader's
 // settings, the turntable and its inertia, Inspect and a view change in flight, an armed action and the idle timer.
-// Not carried: render caches, the quality governor and the WebGL fade-in, which start as on a first load
+// Not carried: render caches and the quality governor, which start as on a first load. The figure it replaces keeps
+// running while this one mounts, so the state is taken twice: peek() to warm up on, take() (which stops it) to show
 const carryLets = () => ({ historyClock, seekRecorded, idleArmed, holdAt, wasSettled, reducedTugHeld, doneSaid, tugSaid, readerCabin, tourCut, engSeq, lever, leverDir, checkT, checkStill, omega, turnTarget, clock, inspectCabin });
 A3.snapshot = () =>
   structuredClone({
@@ -2808,12 +2820,15 @@ A3.snapshot = () =>
     lightState,
     idleLeft: idleArmed && pv.mode === "hold" ? Math.max(0, idleDue - performance.now()) : null,
   });
-if (typeof A3RT_CARRY !== "undefined" && A3RT_CARRY) {
-  const C = A3RT_CARRY;
+const carry = typeof A3RT_CARRY !== "undefined" ? A3RT_CARRY : null;
+const restore = (C) => {
+  clearTimeout(idleTimer);
+  armed = inspect = transit = null;
   sim = C.sim;
   const { glShare: _glShare, first: _first, ...pvCarried } = C.pv;
   Object.assign(pv, pvCarried);
   Object.assign(env, C.env);
+  history.length = 0;
   history.push(...C.history);
   ({ historyClock, seekRecorded, idleArmed, holdAt, wasSettled, reducedTugHeld, doneSaid, tugSaid, readerCabin, tourCut, engSeq, lever, leverDir, checkT, checkStill, omega, turnTarget, clock, inspectCabin } = C.lets);
   if (C.armed && ARMED[C.armed.kind]) armed = { ...C.armed, then: () => ARMED[C.armed.kind](C.armed.arg) };
@@ -2825,13 +2840,57 @@ if (typeof A3RT_CARRY !== "undefined" && A3RT_CARRY) {
   nameView(viewOf(pv.inspect));
   if (C.idleLeft !== null) idleTimer = armIdle(C.idleLeft);
   A3.state = sim.state;
+};
+/**
+ * The figure's code run on its own state before it is shown, a part of the airframe at a time and a frame apart: the
+ * first full frame of a fresh boot took 200-280 ms (nothing compiled yet), with the page held still. Then a few whole
+ * ticks, with the lights already up if their programs have linked, so the swap is one ordinary frame.
+ */
+async function warmUp() {
+  const beat = () => new Promise((done) => requestAnimationFrame(() => setTimeout(done, 0)));
+  const runs = controller.scene().runs.length;
+  if (canvas && controller.hide) {
+    const values = follow(F.channelsOf(sim.state, pv));
+    const mask = new Uint8Array(runs);
+    for (let at = 0; at < runs; at += 100) {
+      mask.fill(1);
+      mask.fill(0, at, at + 100);
+      controller.hide(mask);
+      own = true;
+      controller.set(values, { detail: 1 });
+      own = false;
+      await beat();
+      canvas.paint();
+      await beat();
+    }
+    controller.hide(null);
+    gearHidden = false;
+    toolTurn = true;
+  }
+  for (let i = 0; i < 60 && A3GL.info && A3GL.info.pending; i++) await beat();
+  if (A3GL.ok) env.glShare = { x: 1, v: 0 };
+  for (let i = 0; i < 4; i++) {
+    tick(performance.now());
+    await beat();
+  }
 }
-syncLever();
-syncLegend();
-writeReadout();
+const syncAll = () => {
+  syncLever();
+  syncLegend();
+  writeReadout();
+};
+if (carry && carry.take) await new Promise((done) => requestAnimationFrame(() => setTimeout(done, 0)));
+if (carry) restore(carry.peek ? carry.peek() : carry);
+syncAll();
 // fu/lights: the first tick in a task of its own (item 34)
 await new Promise((done) => setTimeout(done, 0));
 // fu/lights end
+if (carry && carry.take) {
+  await warmUp();
+  restore(carry.take());
+  syncAll();
+  warming = false;
+}
 // one synchronous frame so the first paint is the real state (reduced motion keeps it)
 // fu/perf: the IntersectionObserver may already have reported the stage and woken the loop (the mount yields now):
 // keep what it saw, and one loop

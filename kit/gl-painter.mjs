@@ -2248,7 +2248,8 @@ function gpMountWith(stage, controller, options, async) {
     next.paint();
     if (typeof console !== "undefined") console.info("gl painter: context lost, the canvas painter took over");
   };
-  const able = gpCapable(options.samples ?? 4);
+  // (asked once a page: the probe makes and drops a context, 40 ms in the middle of a theme switch)
+  const able = (globalThis.__gpAble ??= gpCapable(options.samples ?? 4));
   if (!able.ok) {
     // the canvas painter, as the page would mount it without this option
     if (typeof console !== "undefined") console.info(`gl painter: ${able.why}; the canvas painter draws the airframe`);

@@ -1386,7 +1386,7 @@ function cpMountWith(stage, controller, { keepSvg = false, vary = null, only = n
           else if (gl && child.width > 1 && getComputedStyle(child).display !== "none") out.push(`<image href="${child.toDataURL("image/png")}" x="0" y="0" width="${W}" height="${H}" preserveAspectRatio="none"/>`);
         }
       }
-      const css = [...document.querySelectorAll("style")].map((s) => s.textContent).join("\n");
+      const css = [...stage.ownerDocument.querySelectorAll("style")].map((s) => s.textContent).join("\n");
       const holder = stage.closest("[data-theme]");
       const theme = holder ? holder.getAttribute("data-theme") : "dark";
       const card = getComputedStyle(stage.closest(".iso-plate") || stage).getPropertyValue("--anatomy-card").trim() || "#fff";

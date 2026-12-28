@@ -44,8 +44,10 @@ window.__A3RT = (() => {
     }
     R.ctxs.clear();
   }
-  async function boot(THEME, A3RT_CARRY = null) {
-    if (live) throw new Error("a380: a figure is live; dispose it before booting another");
+  // `A3RT_CARRY`: another figure's state to start from, or { peek, take } while that figure still runs (a theme switch:
+  // take() must stop it). `root`: the element the figure's markup is in, when the page holds two
+  async function boot(THEME, A3RT_CARRY = null, root = realDoc) {
+    if (live && !(A3RT_CARRY && A3RT_CARRY.take)) throw new Error("a380: a figure is live; dispose it before booting another");
     const R = { dead: false, raf: new Set(), timers: new Set(), intervals: new Set(), docL: [], mql: [], obs: [], ctxs: new Set() };
     live = R;
     // the boot's own frame callbacks and timers: none runs after dispose()
@@ -110,6 +112,9 @@ window.__A3RT = (() => {
       R.docL.push([type, fn, opts]);
       realDoc.addEventListener(type, fn, opts);
     };
+    // and its document.querySelector( calls as these: its own markup's, not the other figure's
+    const A3RT_find = (sel) => root.querySelector(sel);
+    const A3RT_findAll = (sel) => root.querySelectorAll(sel);
     const ResizeObserver = class extends W.ResizeObserver {
       constructor(cb) {
         super(cb);

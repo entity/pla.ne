@@ -1057,7 +1057,7 @@ export function build(ctx) {
   // lobe as the shader draws them (gl/runway.mjs: smoothstep(0, .35) of the view direction along the runway, here cos of
   // the bearing), so side-on the bar fades through dark, not through a mix of the two (review fu-1: salmon side-on)
   // fu/r2-lights: the lobe takes the shader's own viewer direction (gl/runway.js st.vaX), the turn's cosine before it runs
-  const vaX = "(typeof __a380 !== 'undefined' && __a380.stage && typeof __a380.stage.vaX === 'number' ? __a380.stage.vaX : Math.cos((40 - (ch.turn || 0)) * Math.PI / 180))";
+  const vaX = "(typeof A3 !== 'undefined' && A3 && A3.stage && typeof A3.stage.vaX === 'number' ? A3.stage.vaX : Math.cos((40 - (ch.turn || 0)) * Math.PI / 180))";
   // (review fu-r2: by day the lobe as an opacity faded the red dot to pink, R−G 73 against GL's 193 at b −80)
   if (LIGHT_PAGE) {
     // by day: the cover follows the core's (lampInk's alpha reaches .95 at energy 2.3, half the lobe), and the full-energy
