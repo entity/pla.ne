@@ -229,6 +229,9 @@ class GpContext {
     this.nv = 0;
     this.ib = new Uint32Array(3 * 65536);
     this.ni = 0;
+    // the frame's draws, in paint order: the geometry of the whole frame is uploaded once (submit()), then drawn by range
+    this.cmds = [];
+    this.from = 0; // the first index of the batch being built
     // the current path, in device px: points and subpaths (start, end, closed)
     this.px = gpF(4096);
     this.py = gpF(4096);
@@ -652,7 +655,7 @@ class GpContext {
     this.depth -= GP_DEPTH;
     if (this.depth < -0.999) {
       // (half a million calls since the last clear: never in a frame of this figure) start again over a fresh depth
-      this.flush();
+      this.submit();
       this.clearDepth();
     }
     return z;
@@ -914,7 +917,6 @@ class GpContext {
   }
   // a fill the triangles cannot express (holes, self-intersection, an even-odd overlap): stencil then cover
   stencilFill(col, z, evenodd) {
-    const gl = this.gl;
     if (this.lost) return;
     this.stats.stencil++;
     this.flush();
@@ -948,7 +950,12 @@ class GpContext {
     this.vert(x0, y1, z, col);
     this.tri(q, q + 1, q + 2);
     this.tri(q, q + 2, q + 3);
-    this.upload();
+    this.cmds.push({ kind: evenodd ? 2 : 1, start, mid, end: this.ni, blend: this.blendMode, scissor: this.scissor });
+    this.from = this.ni;
+  }
+  // a recorded stencil fill: the stencil pass over [start, mid), the cover quad over [mid, end)
+  drawStencil(start, mid, end, evenodd) {
+    const gl = this.gl;
     gl.enable(gl.STENCIL_TEST);
     gl.colorMask(false, false, false, false);
     gl.depthMask(false);
@@ -965,11 +972,9 @@ class GpContext {
     gl.depthFunc(gl.LESS);
     gl.stencilFunc(gl.NOTEQUAL, 0, evenodd ? 1 : 0xff);
     gl.stencilOp(gl.ZERO, gl.ZERO, gl.ZERO);
-    gl.drawElements(gl.TRIANGLES, 6, gl.UNSIGNED_INT, mid * 4);
+    gl.drawElements(gl.TRIANGLES, end - mid, gl.UNSIGNED_INT, mid * 4);
     gl.disable(gl.STENCIL_TEST);
     this.stats.draws += 2;
-    this.nv = 0;
-    this.ni = 0;
   }
   // ---- strokes
   stroke(path) {
@@ -1380,7 +1385,7 @@ class GpContext {
     const alpha = c0.a * this.globalAlpha;
     if (alpha <= 0 || !text) return;
     this.stats.text++;
-    this.flush();
+    this.submit(); // (a quad of its own program: what was recorded before it is drawn first)
     const gl = this.gl;
     const s = this.scaleOf();
     const key = [text, this.font, this.textAlign, this.textBaseline, this.letterSpacing, this.fillStyle, Math.round(s * 64)].join("|");
@@ -1508,7 +1513,7 @@ class GpContext {
   }
   clearRect(x, y, w, h) {
     this.begin();
-    this.flush();
+    this.submit();
     if (this.lost) return;
     const gl = this.gl;
     // device px under the current transform (the painter clears under the identity)
@@ -1642,10 +1647,14 @@ class GpContext {
     gl.enable(gl.BLEND);
     this.blendNow();
     gl.disable(gl.CULL_FACE);
+    this.scissorNow();
+  }
+  scissorNow() {
+    const gl = this.gl;
     if (this.scissor) {
       const r = this.scissor;
       gl.enable(gl.SCISSOR_TEST);
-      gl.scissor(r[0], H - r[3], Math.max(0, r[2] - r[0]), Math.max(0, r[3] - r[1]));
+      gl.scissor(r[0], this.fbH - r[3], Math.max(0, r[2] - r[0]), Math.max(0, r[3] - r[1]));
     } else gl.disable(gl.SCISSOR_TEST);
   }
   upload() {
@@ -1660,24 +1669,43 @@ class GpContext {
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, this.ib.subarray(0, this.ni), gl.STREAM_DRAW);
     this.stats.verts += this.nv;
   }
-  // draw the batch so far
+  // end the batch so far: recorded with its composite mode and scissor, drawn by submit()
   flush() {
-    if (this.ni === 0 || this.lost) {
-      this.nv = 0;
-      this.ni = 0;
-      return;
+    if (this.ni === this.from) return;
+    this.cmds.push({ kind: 0, start: this.from, mid: this.ni, end: this.ni, blend: this.blendMode, scissor: this.scissor });
+    this.from = this.ni;
+  }
+  // upload everything recorded in one piece and draw it in order (an upload per batch was about 280 a frame, 6 MB)
+  submit() {
+    this.flush();
+    const cmds = this.cmds;
+    if (cmds.length && !this.lost) {
+      const { blendMode, scissor } = this;
+      if (this.upload() !== false) {
+        const gl = this.gl;
+        for (const c of cmds) {
+          if (c.blend !== this.blendMode) {
+            this.blendMode = c.blend;
+            this.blendNow();
+          }
+          if (c.scissor !== this.scissor) {
+            this.scissor = c.scissor;
+            this.scissorNow();
+          }
+          if (c.kind === 0) {
+            gl.drawElements(gl.TRIANGLES, c.end - c.start, gl.UNSIGNED_INT, c.start * 4);
+            this.stats.draws++;
+          } else this.drawStencil(c.start, c.mid, c.end, c.kind === 2);
+        }
+        gl.bindVertexArray(null);
+      }
+      this.blendMode = blendMode;
+      this.scissor = scissor;
     }
-    const gl = this.gl;
-    if (this.upload() === false) {
-      this.nv = 0;
-      this.ni = 0;
-      return;
-    }
-    gl.drawElements(gl.TRIANGLES, this.ni, gl.UNSIGNED_INT, 0);
-    gl.bindVertexArray(null);
-    this.stats.draws++;
+    cmds.length = 0;
     this.nv = 0;
     this.ni = 0;
+    this.from = 0;
   }
   // the first drawing call since the last commit schedules one (after the painter's synchronous paint)
   begin() {
@@ -1686,9 +1714,10 @@ class GpContext {
     queueMicrotask(() => this.commit());
   }
   commit() {
+    if (this.lost) this.submit(); // (drops what was recorded)
     if (!this.pending || this.lost) return;
     this.pending = false;
-    this.flush();
+    this.submit();
     const gl = this.gl;
     if (this.target() === false) return;
     gl.disable(gl.SCISSOR_TEST);

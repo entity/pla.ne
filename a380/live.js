@@ -104,6 +104,7 @@ let toolTurn = false; // a tool turned the controller: the next tick must set (n
 let toolTickQueued = false;
 let lastSetMs = 0;
 let ema = 0;
+let cabDim = null; // --a3-cab-dim: the theme's (a theme switch remounts), read once: a read after the dimmer's writes forced a style pass
 let half = false;
 let frameIndex = 0;
 let lastValues = null;
@@ -2552,11 +2553,14 @@ function tick(now) {
     lastSetMs = performance.now() - t0;
     if (!inspect) measureFigureTop(); // the composition follows the pose (applyView)
     own = false;
-    ema = ema ? 0.9 * ema + 0.1 * lastSetMs : lastSetMs;
-    // half rate (DESIGN §5.11 lever 1, review round 3): from a 10 ms set() (the turn measured 12.9 ms on a desktop GPU
-    // and stayed at full rate under the old 14 ms threshold); back to full rate under 6 ms
-    if (ema > 10) half = true;
-    else if (ema < 6) half = false;
+    // the mount's first set() runs cold code and a stall is not the pose's cost: neither may latch half rate, which
+    // draws the airframe on alternate frames (a tour that ran 21 ms, 4 ms, 21 ms, 4 ms for seconds after the load)
+    if (mounted) ema = ema ? 0.9 * ema + 0.1 * Math.min(lastSetMs, 20) : Math.min(lastSetMs, 10);
+    // half rate (DESIGN §5.11 lever 1): from a 14 ms set(), back to full rate under 11 ms. It does not raise the poses a
+    // second, it alternates long and short frames, so only a machine that cannot hold the rate takes it (at 10 and 6 ms
+    // a fast desktop, about 8 ms a set() while the light programs link, stayed in it)
+    if (ema > 14) half = true;
+    else if (ema < 11) half = false;
     lastValues = values;
     toolTurn = false;
     mounted = true;
@@ -2611,7 +2615,7 @@ function tick(now) {
     // fu/perf: the painter tints the cabin faces at paint time (kit patch 24, PLAN item 42), no 80 ms re-bake
     if (canvas && canvas.tint && cabinMixCanvas !== mix) {
       cabinMixCanvas = mix;
-      restyled = canvas.tint(CABIN_RUN, getComputedStyle(stage).getPropertyValue("--a3-cab-dim").trim(), Math.round((1 - mix) * (LIGHT ? 35 : 50)) / 100);
+      restyled = canvas.tint(CABIN_RUN, (cabDim ??= getComputedStyle(stage).getPropertyValue("--a3-cab-dim").trim()), Math.round((1 - mix) * (LIGHT ? 35 : 50)) / 100);
     } else // fu/perf end
     if (canvas && canvas.restyle && pv.cabin > 0 && cabinMixCanvas !== mix) {
       cabinMixCanvas = mix;
