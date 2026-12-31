@@ -413,7 +413,8 @@ let wasSettled = true;
 const IDLE_MS = 30000; // DESIGN §7.6: the tour resumes after 30 s without input
 const IDLE_WAIT_MAX = 150000; // a phase that can never settle (stopped on the runway with the engines off) still resumes
 function hold(why) {
-  if (pv.mode !== "hold") pv.mode = "hold";
+  const entering = pv.mode !== "hold";
+  if (entering) pv.mode = "hold";
   clearTimeout(idleTimer);
   // a tool (drive.mjs, turn-check) holding the controller is not a reader: the tour does not resume under it, so a
   // slow verification session is not turned away from the bearing it set
@@ -421,7 +422,9 @@ function hold(why) {
   holdAt = performance.now();
   wasSettled = heldSettled();
   if (idleArmed) idleTimer = armIdle(IDLE_MS);
-  syncLegend();
+  // Every pointer move over the aircraft renews the idle timer. Once held, hovering changes no controls.
+  if (entering || why !== "hover") syncLegend();
+  return entering;
 }
 /** The held phase has finished what it was asked to do: no seek, no engine start, its goals met (the gate: doors still). */
 function heldSettled() {
@@ -1900,10 +1903,7 @@ stage.addEventListener("pointermove", (e) => {
     if (!hoverAt) return;
     const name = pickAt(hoverAt.x, hoverAt.y);
     // hovering a part is input: the tour holds (motion.md, "Idle tour"), and resumes 30 s after the last input
-    if (name) {
-      hold("hover");
-      wake();
-    }
+    if (name && hold("hover")) wake();
     if (name !== (picked && !picked.leaving ? picked.name : null)) {
       pointerPick = true; // fu/r2-interaction: a real move speaks the name
       showLabel(name);
@@ -2009,7 +2009,8 @@ function transitTurn(dt) {
     T.named = true;
     nameView(T.to);
   }
-  const u = clamp((T.t - T.dOut) / Math.max(1e-6, T.dTurn), 0, 1);
+  // When nearly aligned the last few degrees turn during the zoom.
+  const u = clamp((T.t - T.dOut) / Math.max(1e-6, T.direct ? T.dIn : T.dTurn), 0, 1);
   pv.turn = T.turn0 + (T.turn1 - T.turn0) * smootherStep(u);
   if (T.t >= T.dOut + T.dTurn + T.dIn) {
     pv.turn = T.turn1;
@@ -2032,7 +2033,14 @@ function transitView(T) {
     return [T.zMid, lerp(from[0], to[0], x), lerp(from[1], to[1], x)];
   }
   const x = T.dIn > 0 ? smootherStep((T.t - T.dOut - T.dTurn) / T.dIn) : 1;
-  return [Math.exp(lerp(Math.log(T.zMid), Math.log(T.to.zoom), x)), to[0], to[1]];
+  const z = Math.exp(lerp(Math.log(T.zMid), Math.log(T.to.zoom), x));
+  if (T.direct) {
+    // No preceding turn to centre the anchor. Ease its remaining offset in screen pixels, so a large zoom
+    // keeps the part in view all the way in.
+    const left = (1 - x) * Math.min(1, T.zFrom / z);
+    return [z, lerp(to[0], from[0], left), lerp(to[1], from[1], left)];
+  }
+  return [z, to[0], to[1]];
 }
 const VB = (() => {
   const vb = deckSvg.viewBox.baseVal;
@@ -2057,6 +2065,13 @@ function inspectStep(dir, id) {
   if (i < 0 || i >= VIEWS.length) return leaveInspect();
   const v = VIEWS[i];
   const from = inspect ? inspect.view : null;
+  const want = F.turnOfBearing(v.bearing);
+  const toTurn = pv.turn + (((((want - pv.turn) % 360) + 540) % 360) - 180);
+  const turnBy = Math.abs(toTurn - pv.turn);
+  // Many parts share a destination. Show the second seat's label without restarting the same zoom.
+  // After a manual turn the reader can still centre the view again.
+  const centred = turnBy < 0.01 && turnTarget === null && !omega;
+  if (from === v && (transit?.to === v || (centred && pv.cabinTarget === (v.cutaway ? 1 : 0)))) return;
   // the reader's cutaway, restored on leave. fu/r2-interaction (sort review): not the tour's (pv.cabinTarget at the gate
   // is the tour's while it shows its cutaway): Inspect takes the cutaway over, a view with cutaway 0 closes it, and
   // leaving restores the reader's own choice
@@ -2066,23 +2081,24 @@ function inspectStep(dir, id) {
   }
   inspect = { view: v, index: i };
   readoutView = { label: v.label, index: i, count: VIEWS.length }; // fu/f4-interaction
-  const want = F.turnOfBearing(v.bearing);
-  const toTurn = pv.turn + (((((want - pv.turn) % 360) + 540) % 360) - 180);
   omega = 0;
   // follow-up review 1: the turn eased in 0.12 s while the zoom took 0.6 s and more, so Cockpit → First swept about 106°
   // across empty platter, a flap and a nacelle at 20×. A view change now goes through a zoomed-out midpoint: out to at
   // most 2×, then the turn, then in to the new view (reduced motion jumps)
-  if (!still.matches && (Math.abs(toTurn - pv.turn) > 3 || from)) {
+  if (!still.matches && (turnBy > 3 || from !== v)) {
     turnTarget = null;
     const zFrom = Math.max(1, env.zoom.x);
+    // Back leaves the turntable aligned. Use the same timed zoom on re-entry, without a detour through 2×
+    // or the much longer tail of the spring that follows a manually turned view.
+    const direct = !from && turnBy <= 3;
     // a view that fades parts (by zoom, build.mjs INSPECT_FADE; the Deck plan's ghost) hands over at 1× so nothing
     // pops; the others at 2×. The old view stays named (its fades held) until the zoom-out ends
     const fades = (x) => x && FADING_VIEWS.has(x.id);
-    const zMid = fades(from) || fades(v) ? 1 : Math.min(zFrom, v.zoom, 2);
-    transit = { from, to: v, t: 0, turn0: pv.turn, turn1: toTurn, zFrom, zMid: Math.min(zFrom, zMid), c0: [env.cx.x, env.cy.x], named: false };
+    const zMid = direct ? zFrom : fades(from) || fades(v) ? 1 : Math.min(zFrom, v.zoom, 2);
+    transit = { from, to: v, direct, t: 0, turn0: pv.turn, turn1: toTurn, zFrom, zMid, c0: [env.cx.x, env.cy.x], named: false };
     transit.dOut = transit.zFrom > transit.zMid * 1.01 ? 0.25 + 0.22 * Math.log(transit.zFrom / transit.zMid) : 0;
-    transit.dTurn = Math.abs(toTurn - pv.turn) > 0.5 ? 0.3 + 0.0045 * Math.abs(toTurn - pv.turn) : 0;
-    transit.dIn = v.zoom > transit.zMid * 1.01 ? 0.25 + 0.22 * Math.log(v.zoom / transit.zMid) : 0;
+    transit.dTurn = !direct && turnBy > 0.5 ? 0.3 + 0.0045 * turnBy : 0;
+    transit.dIn = direct || v.zoom > zMid * 1.01 ? 0.25 + 0.22 * Math.abs(Math.log(v.zoom / zMid)) : 0;
   } else {
     transit = null;
     turnTarget = toTurn;
