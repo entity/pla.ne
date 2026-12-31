@@ -918,9 +918,29 @@ function t3SubPairsOf(text) {
   return list;
 }
 
-// the kinds whose preparation reads the unit (their facet counts and tolerances); every other run, every cloud and every
-// layer list is the same at any unit
+// A zoom changes only the facet counts and joint tolerance. Keep a single set of planes, collision points,
+// axes and drawing roles for each part, even when the reader visits every zoom step.
 const t3ByUnit = (run) => run.kind === "round" || run.kind === "ball" || run.kind === "lathe";
+
+function t3ScaleRun(run, P, unit) {
+  const k = P.scale * T3_ROOT;
+  run.unit = unit;
+  if (run.kind === "ball") {
+    run.limb = Math.max(32, Math.min(160, Math.ceil((T3_TAU * run.r * k * unit) / 1.5)));
+    for (let i = 0; i < run.flats.length; i++) run.rimCount[i] = Math.max(20, Math.min(120, Math.ceil((T3_TAU * run.flats[i].rho * k * unit) / 1.5)));
+    return;
+  }
+  const around = T3_TAU * run.rmax * k * unit;
+  const small = run.kind === "round" && around < 30;
+  run.fine = Math.max(small ? 16 : 24, Math.min(96, Math.ceil(around / 2.2)));
+  run.dirs = Math.max(small ? 16 : 32, Math.min(256, Math.ceil(around / 1.5)));
+  run.capCount = Math.max(small ? 16 : 24, Math.min(160, Math.ceil(around / 1.5)));
+  if (run.kind === "lathe") return;
+  run.jtol = 0.75 / (unit || 1); // a seam within 0.75 px of the silhouette stays outline
+  run.domeCount = Math.max(small ? 12 : 16, Math.min(48, Math.round(run.fine * 0.75)));
+  // A sub-banded round's arcs at twice the density: the 13 band boundaries follow the true cone more closely.
+  if (run.hb) run.fine = Math.max(run.fine, Math.min(192, Math.ceil(around / 1.1)));
+}
 
 function t3PrepareRun(data, part, index, unit) {
   const P = data.P;
@@ -928,9 +948,9 @@ function t3PrepareRun(data, part, index, unit) {
   run.role = Object.fromEntries(run.roles.map((role, j) => [role.name, j]));
   if (part.kind === "prism") t3PreparePrism(run, part);
   else if (part.kind === "hull") t3PrepareHull(run, part);
-  else if (part.kind === "round") t3PrepareRound(run, part, P, unit);
-  else if (part.kind === "ball") t3PrepareBall(run, part, P, unit);
-  else if (part.kind === "lathe") t3PrepareLathe(run, part, P, unit);
+  else if (part.kind === "round") t3PrepareRound(run, part);
+  else if (part.kind === "ball") t3PrepareBall(run, part);
+  else if (part.kind === "lathe") t3PrepareLathe(run, part);
   else if (part.kind === "tube") t3PrepareTube(run, part, data);
   else if (part.kind === "item") {
     run.version = 0;
@@ -944,6 +964,9 @@ function t3PrepareRun(data, part, index, unit) {
     run.F = part.spec.F ?? null;
     run.ribs = part.details && part.details.ribs ? part.details.ribs : null;
   }
+  if (t3ByUnit(run)) t3ScaleRun(run, P, unit);
+  // Only the lines in t3Faded and the dots read the moving figure's detail level.
+  run.hasDetail = Boolean(run.inset || run.ribs || run.rings || run.dots.length);
   run.slots = part.spec.slots ?? {};
   run.cloud = t3Cloud(run, part);
   run.axes = t3Axes(run, part);
@@ -2182,9 +2205,8 @@ function t3RibLines(geo, F, cam, ribs, sx, sy) {
   return lines;
 }
 
-function t3PrepareRound(run, part, P, unit) {
+function t3PrepareRound(run, part) {
   const spec = part.spec;
-  const k = P.scale * T3_ROOT;
   run.F = spec.F;
   run.s0 = spec.s0;
   run.s1 = spec.s1;
@@ -2194,21 +2216,12 @@ function t3PrepareRound(run, part, P, unit) {
   run.hb = spec.hb ? 1 : 0;
   run.jt = spec.jt ?? null; // f3-engine: the end rings' joint tones (0 faint, 1 mid, -1 none), or null
   run.jn = spec.jn ?? null; // f3-engine: the slope dr/ds of the round across each joint ring (in this round's s), or null
-  run.jtol = 0.75 / (unit || 1); // f3-engine: 0.75 px in kit units: a seam closer than this to the union's silhouette stays outline
   const g = (spec.r1 - spec.r0) / (spec.s1 - spec.s0 || 1);
   const norm = Math.hypot(1, g);
   run.nr = 1 / norm;
   run.na = -g / norm;
   run.g = g;
-  const rmax = Math.max(spec.r0, spec.r1);
-  const around = T3_TAU * rmax * k * unit;
-  run.fine = Math.max(around < 30 ? 16 : 24, Math.min(96, Math.ceil(around / 2.2)));
-  run.dirs = Math.max(around < 30 ? 16 : 32, Math.min(256, Math.ceil(around / 1.5)));
-  run.capCount = Math.max(around < 30 ? 16 : 24, Math.min(160, Math.ceil(around / 1.5)));
-  run.domeCount = Math.max(around < 30 ? 12 : 16, Math.min(48, Math.round(run.fine * 0.75)));
-  // kit patch 17: a sub-banded round's arcs at twice the density (its 13 band boundaries sit closer together, so the
-  // chords between them must follow the true cone more closely)
-  if (spec.hb) run.fine = Math.max(run.fine, Math.min(192, Math.ceil(around / 1.1)));
+  run.rmax = Math.max(spec.r0, spec.r1);
   const comps = [];
   for (const [end, s, r] of [[0, spec.s0, spec.r0], [1, spec.s1, spec.r1]]) comps.push(spec.ends[end] === "dome" ? 1 : 0, s, r);
   run.components = comps;
@@ -2371,9 +2384,8 @@ function t3EmitRound(run, cam, f) {
   }
 }
 
-function t3PrepareBall(run, part, P, unit) {
+function t3PrepareBall(run, part) {
   const spec = part.spec;
-  const k = P.scale * T3_ROOT;
   run.c = spec.c;
   run.r = spec.r;
   run.flats = spec.flats.map((flat) => {
@@ -2382,8 +2394,7 @@ function t3PrepareBall(run, part, P, unit) {
     const [u, v] = t3Basis(n);
     return { n, d: flat.d, rho, u, v };
   });
-  run.limb = Math.max(32, Math.min(160, Math.ceil((T3_TAU * spec.r * k * unit) / 1.5)));
-  run.rimCount = run.flats.map((flat) => Math.max(20, Math.min(120, Math.ceil((T3_TAU * flat.rho * k * unit) / 1.5))));
+  run.rimCount = new Array(run.flats.length);
 }
 
 function t3ClipConvex(subject, clip) {
@@ -2528,17 +2539,14 @@ function t3EmitBall(run, cam, f) {
   t3HullOut(f, hull);
 }
 
-function t3PrepareLathe(run, part, P, unit) {
+function t3PrepareLathe(run, part) {
   const spec = part.spec;
-  const k = P.scale * T3_ROOT;
   run.F = spec.F;
   run.levels = spec.levels;
   run.caps = spec.caps;
   let rmax = 0;
   for (let i = 0; i < spec.levels.length; i += 4) rmax = Math.max(rmax, spec.levels[i + 1]);
-  run.fine = Math.max(24, Math.min(96, Math.ceil((T3_TAU * rmax * k * unit) / 2.2)));
-  run.dirs = Math.max(32, Math.min(256, Math.ceil((T3_TAU * rmax * k * unit) / 1.5)));
-  run.capCount = Math.max(24, Math.min(160, Math.ceil((T3_TAU * rmax * k * unit) / 1.5)));
+  run.rmax = rmax;
   const comps = [];
   for (let i = 0; i < spec.levels.length; i += 4) comps.push(0, spec.levels[i], spec.levels[i + 1]);
   run.components = comps;
@@ -4570,14 +4578,14 @@ function t3Mount(stage, data, { onHold = null, onFrame = null, follow = null, pa
     return a.t[0] === b.t[0] && a.t[1] === b.t[1] && a.t[2] === b.t[2];
   };
   let lastUnit = unit;
+  let detail = 1;
+  let lastDetail = detail;
   let lastElevation = null; // f3-engine: the elevation the frames were last emitted at
   let moved = 0;
   let snapshotNext = false;
   let itemDirty = false;
   let hidden = null; // hide(): 1 per run index the page knows no pixel of can show
   const parked = new Uint8Array(frames.length);
-  let renewed = null; // setUnit(): 1 per run prepared at another unit since it was last emitted
-  const preparedAt = new Map(); // unit -> its unit-dependent runs (a zoom out passes the steps the zoom in made)
   const emittedList = [];
   const shiftOn = Boolean(shift);
   const emitAt = shiftOn ? new Array(count) : null;
@@ -4635,8 +4643,11 @@ function t3Mount(stage, data, { onHold = null, onFrame = null, follow = null, pa
     cams = t3Cams(scene, values);
     t3State.detail = detail;
     const poses = cams.poses;
-    const fresh = lastUnit !== unit || !lastPoses || cams.elevation !== lastElevation; // f3-engine: a new elevation re-emits every run
+    const fresh = !lastPoses || cams.elevation !== lastElevation; // f3-engine: a new elevation re-emits every run
+    const scaled = lastUnit !== unit;
+    const fading = lastDetail !== detail;
     let emitted = 0;
+    let detailOnly = 0;
     emittedList.length = 0;
     let shifted = 0;
     for (const run of scene.runs) {
@@ -4657,13 +4668,15 @@ function t3Mount(stage, data, { onHold = null, onFrame = null, follow = null, pa
       }
       const back = parked[run.index] === 1;
       parked[run.index] = 0;
-      const renew = renewed !== null && renewed[run.index] === 1;
+      const renew = scaled && t3ByUnit(run);
       const changed = fresh || back || renew || (g >= 0 ? !samePose(poses[g], lastPoses[g]) : false);
-      if (!changed) continue;
+      const redrawDetail = fading && run.hasDetail;
+      if (!changed && !redrawDetail) continue;
+      if (!changed) detailOnly++;
       const domRun = snapshotting || domLayer[run.layer];
       const cam = g >= 0 ? cams[g] : cams.world;
       const f = frames[run.index];
-      const base = shiftOn && !fresh && !back && !renew && !snapshotting ? emitAt[run.index] : null;
+      const base = shiftOn && !fresh && !back && !renew && !redrawDetail && !snapshotting ? emitAt[run.index] : null;
       if (base && sameView(base, cam)) {
         const dx = cam.ox - base.ox;
         const dy = cam.oy - base.oy;
@@ -4690,7 +4703,7 @@ function t3Mount(stage, data, { onHold = null, onFrame = null, follow = null, pa
       emitted++;
     }
     stats.shifted = shifted;
-    renewed = null;
+    lastDetail = detail;
     lastPoses = poses;
     lastElevation = cams.elevation; // f3-engine
     lastUnit = unit;
@@ -4703,7 +4716,8 @@ function t3Mount(stage, data, { onHold = null, onFrame = null, follow = null, pa
     // previous one (it depends only on the frames and the poses), so it is not solved again
     // (a380 follow-up r1: the mount's own first render is at the data's rest values, whose order the build solved and
     // stored as layer.rest: it is not solved again, 200 ms on a phone at 4x CPU)
-    const still = (atRest && !snapshotting) || (!fresh && !snapshotting && emitted === 0 && shifted === 0 && !itemDirty);
+    // Lines fading back in after a drag change the drawing but leave every hull in the same place.
+    const still = (atRest && !snapshotting) || (!fresh && !snapshotting && emitted === detailOnly && shifted === 0 && !itemDirty);
     atRest = false;
     itemDirty = false;
     stats.reordered = still ? 0 : 1;
@@ -4759,17 +4773,10 @@ function t3Mount(stage, data, { onHold = null, onFrame = null, follow = null, pa
     if (onFrame) onFrame(controller);
     return { ...stats };
   };
-  let detail = 1;
   // r2-perf (kit-patches.md 36): the canvas painter's visible rectangle (kit units), or null (every run in full)
   let cullRect = null;
   const set = (next, options) => {
-    if (options && options.detail !== undefined) {
-      const value = Math.max(0, Math.min(1, options.detail));
-      if (value !== detail) {
-        detail = value;
-        lastPoses = null;
-      }
-    }
+    if (options && options.detail !== undefined) detail = Math.max(0, Math.min(1, options.detail));
     if (typeof next === "number") {
       const g = data.groups.find((group) => group.kind === "turn");
       if (g) values[g.name] = next;
@@ -4811,6 +4818,7 @@ function t3Mount(stage, data, { onHold = null, onFrame = null, follow = null, pa
         if (Math.abs(next - unit) < 0.05) return;
         unit = next;
         scene = t3Prepare(data, { unit });
+        lastPoses = null;
         render();
       })
     : null;
@@ -4855,17 +4863,9 @@ function t3Mount(stage, data, { onHold = null, onFrame = null, follow = null, pa
     },
     setUnit: (next) => {
       if (Math.abs(next - unit) < 1e-6) return null;
-      // only the round kinds are prepared again and emitted: the whole scene, prepared and drawn twice at every quarter
-      // octave of a zoom, held the frame for 40-65 ms, a dozen times on the way into the cabin
-      if (!preparedAt.has(unit)) preparedAt.set(unit, scene.runs.filter(t3ByUnit));
-      let list = preparedAt.get(next);
-      if (!list) preparedAt.set(next, (list = preparedAt.get(unit).map((run) => t3PrepareRun(data, run.part, run.index, next))));
-      renewed ??= new Uint8Array(frames.length);
-      for (const run of list) {
-        scene.runs[run.index] = run;
-        renewed[run.index] = 1;
-      }
-      scene.unit = unit = lastUnit = next;
+      // At each quarter octave, update only the round parts' sampling. Their world geometry stays the same.
+      for (const run of scene.runs) if (t3ByUnit(run)) t3ScaleRun(run, scene.P, next);
+      scene.unit = unit = next;
       return render();
     },
     angleAt,
