@@ -2256,8 +2256,6 @@ function gpMountWith(stage, controller, options, async) {
     const plain = { ...options, context: null };
     return async ? cpMountAsync(stage, controller, plain) : cpMountWith(stage, controller, plain, null);
   }
-  gpPathClass();
-  if (GpPath2D) globalThis.Path2D = GpPath2D;
   const context = (canvas) => {
     const ctx = new GpContext(canvas, { samples: options.samples ?? 4, onLost: () => fallback() });
     if (!ctx.gl) {
@@ -2315,9 +2313,12 @@ function gpMountWith(stage, controller, options, async) {
     const plain = { ...options, context: null };
     return async ? cpMountAsync(stage, controller, plain) : cpMountWith(stage, controller, plain, null);
   };
-  if (async) return cpMountAsync(stage, controller, { ...options, context }).then(wrap, recover);
+  // Only this painter needs a record of the paths. Replacing window.Path2D made each theme extend the previous
+  // theme's recorder, so a single arc was recorded once per mount and replayed that many times.
+  const paintOptions = { ...options, context, Path: gpPathClass() };
+  if (async) return cpMountAsync(stage, controller, paintOptions).then(wrap, recover);
   try {
-    return wrap(cpMountWith(stage, controller, { ...options, context }, null));
+    return wrap(cpMountWith(stage, controller, paintOptions, null));
   } catch (error) {
     return recover(error);
   }

@@ -419,11 +419,9 @@ const A3GL = (() => {
       const passes = list.passes;
       passes.begin(fx.clock);
       for (const spec of active) {
-        const pass = (values, box) => {
-          if (!box) return 0;
-          spec.layer.set(values);
-          return passes.pass({}, box, fx.clock, spec.layer);
-        };
+        // Each effect supplies the uniforms for this box. Let the scissor reject off-screen boxes before
+        // binding the program or uploading its values (the runway sets its own shared values before its tiles).
+        const pass = (values, box) => passes.pass(values, box, fx.clock, spec.layer);
         spec.draw(fx, pass, spec);
       }
       passes.end();

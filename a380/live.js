@@ -247,7 +247,13 @@ if (typeof ResizeObserver === "function")
     figureOf.classList.toggle("a3-compact", compact); // the legend's touch-size buttons (a380.css)
     measureRoom();
     shown = "";
-    stageWidth = stage.getBoundingClientRect().width; // the composition's CSS px (applyView)
+    const width = stage.getBoundingClientRect().width; // the composition's CSS px (applyView)
+    // A paused figure can be asleep. Give the lights and their mask the new canvas size as well.
+    if (stageWidth !== null && stageWidth !== width) {
+      airMoved = true;
+      if (loopMade) wake();
+    }
+    stageWidth = width;
   }).observe(plate);
 const rateTag = (short = false) => {
   if (pv.paused) return " · paused";

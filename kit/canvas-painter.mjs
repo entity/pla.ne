@@ -58,11 +58,11 @@ function cpStaticMatrix(el) {
   return [m.a, m.b, m.c, m.d, m.e, m.f];
 }
 
-function cpGeometry(el) {
+function cpGeometry(el, Path) {
   const tag = el.localName;
   const num = (name) => parseFloat(el.getAttribute(name) ?? "0") || 0;
-  if (tag === "path") return el.getAttribute("d") ? new Path2D(el.getAttribute("d")) : null;
-  const p = new Path2D();
+  if (tag === "path") return el.getAttribute("d") ? new Path(el.getAttribute("d")) : null;
+  const p = new Path();
   if (tag === "circle") p.arc(num("cx"), num("cy"), num("r"), 0, Math.PI * 2);
   else if (tag === "ellipse") p.ellipse(num("cx"), num("cy"), num("rx"), num("ry"), 0, 0, Math.PI * 2);
   else if (tag === "rect") {
@@ -366,7 +366,7 @@ function cpGradient(ctx, G) {
   return g;
 }
 
-function cpCompilePart(node, run, probe, unsupported, vary) {
+function cpCompilePart(node, run, probe, unsupported, vary, Path) {
   const ops = [];
   const roleOf = (el) => {
     const name = el === node ? "move" : el.getAttribute("data-r");
@@ -431,7 +431,7 @@ function cpCompilePart(node, run, probe, unsupported, vary) {
       op.spacing = cs.letterSpacing === "normal" ? "0px" : cs.letterSpacing;
       op.baseline = cs.dominantBaseline === "central" || cs.dominantBaseline === "middle" ? "middle" : cs.dominantBaseline === "hanging" ? "hanging" : "alphabetic";
     } else {
-      op.path = cpGeometry(el);
+      op.path = cpGeometry(el, Path);
       if (!op.path) {
         unsupported.add(tag);
         return;
@@ -630,7 +630,7 @@ async function cpMountAsync(stage, controller, options = {}) {
   return painter;
 }
 
-function cpMountWith(stage, controller, { keepSvg = false, vary = null, only = null, effects = null, below = null, mask = null, maxRatio = Infinity, grownFaces = true, context = null } = {}, deferred = null) {
+function cpMountWith(stage, controller, { keepSvg = false, vary = null, only = null, effects = null, below = null, mask = null, maxRatio = Infinity, grownFaces = true, context = null, Path = Path2D } = {}, deferred = null) {
   // kit patch 14: the backing store's pixel ratio may be capped (raster cost goes with its square)
   let ratioCap = maxRatio;
   const ratioOf = () => Math.min(ratioCap, window.devicePixelRatio || 1);
@@ -665,7 +665,8 @@ function cpMountWith(stage, controller, { keepSvg = false, vary = null, only = n
       const effect = effects && effects[runs[index].name];
       // kit patch 11: an effect function keeps the part's compiled drawing as its base, drawn by the drawBase() it receives
       const job = () => {
-        const ops = effect === false ? [] : effect ? [{ effect, base: cpCompilePart(node, runs[index], probe, unsupported, vary) }] : cpCompilePart(node, runs[index], probe, unsupported, vary);
+        const base = effect === false ? [] : cpCompilePart(node, runs[index], probe, unsupported, vary, Path);
+        const ops = effect ? [{ effect, base }] : base;
         programs[index] = flatten ? ops.map(flatten) : ops;
         if (spinOf) spinOf(index);
       };
@@ -845,7 +846,7 @@ function cpMountWith(stage, controller, { keepSvg = false, vary = null, only = n
   const pathOf = (op, d) => {
     if (op.last === d) return op.path;
     op.last = d;
-    op.path = d ? new Path2D(d) : null;
+    op.path = d ? new Path(d) : null;
     stats.parsed++;
     return op.path;
   };
@@ -1203,7 +1204,7 @@ function cpMountWith(stage, controller, { keepSvg = false, vary = null, only = n
           T.d = M[3];
           T.e = M[4];
           T.f = M[5];
-          drawPath = new Path2D();
+          drawPath = new Path();
           drawPath.addPath(path, T);
         }
         if (fill !== null) {
@@ -1451,7 +1452,7 @@ function cpMountWith(stage, controller, { keepSvg = false, vary = null, only = n
           if (!run || !test(run.name)) continue;
           const effect = effects && effects[run.name];
           if (effect) continue;
-          programs[index] = cpCompilePart(node, run, probe, unsupported, vary).map(flat);
+          programs[index] = cpCompilePart(node, run, probe, unsupported, vary, Path).map(flat);
           n++;
         }
         if (attach) {
