@@ -314,6 +314,45 @@ async function checkInteractions() {
   const { A3 } = old;
   if (!A3.pv.paused) A3.actions.pause();
   const seats = () => A3.inspect.step(1, "upper");
+  // A camera-only move through the open cabin exercises the cached geometry, its
+  // blend and stencil commands, and the parts newly visible at the edge of the view.
+  const checkPan = () => {
+    const c = A3.canvas;
+    const gp = c?.glContexts?.[0];
+    if (!gp) return;
+    const gl = gp.gl;
+    const w = gl.drawingBufferWidth;
+    const h = gl.drawingBufferHeight;
+    const vb = host.querySelector('svg[data-live="deck"]').viewBox.baseVal;
+    const [x, y] = A3.controller.viewMap(vb.width / 2, vb.height / 2);
+    const zoom = c.base()[0] / (c.fit * c.ratio);
+    const draw = (pixels) => {
+      const ops = c.paint().ops;
+      gp.commit();
+      if (pixels) gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+      return ops;
+    };
+    const cached = new Uint8Array(w * h * 4);
+    const fresh = new Uint8Array(cached.length);
+    try {
+      c.setView(zoom, x, y);
+      draw();
+      draw();
+      c.setView(zoom, x + 7.25, y - 2.5);
+      const replayed = draw(cached);
+      gp.runCopy = undefined;
+      assert(draw(fresh) > replayed, "camera pan did not reuse any drawing");
+      // Moving in the vertex shader rounds a few edge samples differently from
+      // transforming in JS. A misplaced part or a stale buffer changes whole regions.
+      let different = 0;
+      for (let i = 0; i < fresh.length; i++) if (Math.abs(cached[i] - fresh[i]) > 8) different++;
+      assert(fresh.some(Boolean) && different < w * h * 0.001, "cached pan differs from fresh drawing");
+    } finally {
+      delete gp.runCopy;
+      c.setView(zoom, x, y);
+      draw();
+    }
+  };
   const checkUpper = () => {
     const { controller } = A3;
     assert(A3.pv.cabin === 1 && controller.values["cut.up"] > 0, "zoom arrived before the upper roof opened");
@@ -342,6 +381,7 @@ async function checkInteractions() {
   assert(opening.dTurn === 0, "a four-degree turn delayed the start of the zoom");
   await until(() => A3.pv.zoom === 4, "seats did not settle");
   checkUpper();
+  checkPan();
   seats();
   assert(!old.snapshot().transit, "reselecting seats restarted the zoom");
   A3.inspect.leave();

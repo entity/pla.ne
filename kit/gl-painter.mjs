@@ -37,10 +37,12 @@ const GP_VS = `#version 300 es
 layout(location=0) in vec3 aPos;
 layout(location=1) in vec4 aCol;
 uniform vec2 uSize;
+uniform vec2 uPan;
 out vec4 vCol;
 void main() {
   vCol = aCol;
-  gl_Position = vec4(aPos.x * 2.0 / uSize.x - 1.0, 1.0 - aPos.y * 2.0 / uSize.y, aPos.z, 1.0);
+  vec2 p = aPos.xy + uPan;
+  gl_Position = vec4(p.x * 2.0 / uSize.x - 1.0, 1.0 - p.y * 2.0 / uSize.y, aPos.z, 1.0);
 }`;
 const GP_FS = `#version 300 es
 precision mediump float;
@@ -206,6 +208,8 @@ class GpContext {
     };
     this.prog = program(GP_VS, GP_FS);
     this.uSize = gl.getUniformLocation(this.prog, "uSize");
+    this.uPan = gl.getUniformLocation(this.prog, "uPan");
+    this.panX = this.panY = 0;
     this.tprog = null;
     this.vao = gl.createVertexArray();
     gl.bindVertexArray(this.vao);
@@ -234,6 +238,9 @@ class GpContext {
     this.pvu = new Uint32Array(this.pvbuf);
     this.pib = new Uint32Array(3);
     this.gen = 1; // counts the batches kept
+    this.sameRanges = []; // unchanged ranges still resident at the same offsets on the GPU
+    this.sameV = 0;
+    this.gpuGen = -1;
     // the frame's draws, in paint order: the geometry of the whole frame is uploaded once (submit()), then drawn by range
     this.cmds = [];
     this.from = 0; // the first index of the batch being built
@@ -1218,7 +1225,42 @@ class GpContext {
     const k = Math.ceil((sweep < 0 ? -sweep : sweep) / step);
     return k < 1 ? 1 : k > 64 ? 64 : k;
   }
+  // A seam or rib with just two distinct endpoints is already a segment. It needs
+  // neither the scratch copy nor the search for joins.
+  strokeSegment(ax, ay, bx, by, hw, e) {
+    const dx = bx - ax;
+    const dy = by - ay;
+    const l = Math.sqrt(dx * dx + dy * dy);
+    const ux = dx / l;
+    const uy = dy / l;
+    const nx = -uy * hw;
+    const ny = ux * hw;
+    const x0 = ax - ux * e;
+    const y0 = ay - uy * e;
+    const x1 = bx + ux * e;
+    const y1 = by + uy * e;
+    this.room(4, 6);
+    const p = this.pv(x0 + nx, y0 + ny);
+    const q = this.pv(x0 - nx, y0 - ny);
+    const r = this.pv(x1 - nx, y1 - ny);
+    const t = this.pv(x1 + nx, y1 + ny);
+    this.t3(p, q, r);
+    this.t3(p, r, t);
+  }
   strokeLine(xs, ys, o, n, closed, hw, col, z, inv) {
+    this.penInv = inv !== null && inv !== undefined;
+    this.penZ = z;
+    this.penCol = col;
+    const ps = this.penInv ? this.scaleOf() : 1;
+    // a round cap of half width up to one device px is drawn square: they differ by under 0.43 px² at the tip, inside
+    // the stroke's own anti-aliasing (a fan a cap was a tenth of the painter's own time)
+    const cap = this.lineCap === "round" && hw * ps <= 1 ? "square" : this.lineCap;
+    // a square end's extension: a true square cap's (the half width), or for a round cap drawn square the extension of
+    // equal area (π/4 of the true half width: a 0.6-px stroke's round caps had 1.19× the canvas's coverage at hw)
+    const ext = this.lineCap === "round" ? (Math.PI / 4) * this.penTrueHw : hw;
+    if (n === 2 && !closed && cap !== "round" && (Math.abs(xs[o + 1] - xs[o]) >= 1e-9 || Math.abs(ys[o + 1] - ys[o]) >= 1e-9)) {
+      return this.strokeSegment(xs[o], ys[o], xs[o + 1], ys[o + 1], hw, cap === "square" ? ext : 0);
+    }
     this.scratch(n + 1);
     const X = this.sx;
     const Y = this.sy;
@@ -1232,16 +1274,6 @@ class GpContext {
       m++;
     }
     if (closed && m > 1 && Math.abs(X[0] - X[m - 1]) < 1e-9 && Math.abs(Y[0] - Y[m - 1]) < 1e-9) m--;
-    this.penInv = inv !== null && inv !== undefined;
-    this.penZ = z;
-    this.penCol = col;
-    const ps = this.penInv ? this.scaleOf() : 1;
-    // a round cap of half width up to one device px is drawn square: they differ by under 0.43 px² at the tip, inside
-    // the stroke's own anti-aliasing (a fan a cap was a tenth of the painter's own time)
-    const cap = this.lineCap === "round" && hw * ps <= 1 ? "square" : this.lineCap;
-    // a square end's extension: a true square cap's (the half width), or for a round cap drawn square the extension of
-    // equal area (π/4 of the true half width: a 0.6-px stroke's round caps had 1.19× the canvas's coverage at hw)
-    const ext = this.lineCap === "round" ? (Math.PI / 4) * this.penTrueHw : hw;
     const join = this.lineJoin;
     if (m < 2) {
       if (m === 1 && cap !== "butt") {
@@ -1262,29 +1294,7 @@ class GpContext {
       }
       return;
     }
-    if (m === 2 && !closed && cap !== "round") {
-      // one segment (most of the seams and ribs): its quad, with no joins to look for
-      const dx = X[1] - X[0];
-      const dy = Y[1] - Y[0];
-      const l = Math.sqrt(dx * dx + dy * dy);
-      const ux = dx / l;
-      const uy = dy / l;
-      const e = cap === "square" ? ext : 0;
-      const nx = -uy * hw;
-      const ny = ux * hw;
-      const x0 = X[0] - ux * e;
-      const y0 = Y[0] - uy * e;
-      const x1 = X[1] + ux * e;
-      const y1 = Y[1] + uy * e;
-      this.room(4, 6);
-      const p = this.pv(x0 + nx, y0 + ny);
-      const q = this.pv(x0 - nx, y0 - ny);
-      const r = this.pv(x1 - nx, y1 - ny);
-      const t = this.pv(x1 + nx, y1 + ny);
-      this.t3(p, q, r);
-      this.t3(p, r, t);
-      return;
-    }
+    if (m === 2 && !closed && cap !== "round") return this.strokeSegment(X[0], Y[0], X[1], Y[1], hw, cap === "square" ? ext : 0);
     const segs = closed ? m : m - 1;
     const NX = this.snx;
     const NY = this.sny;
@@ -1740,16 +1750,49 @@ class GpContext {
       gl.scissor(r[0], this.fbH - r[3], Math.max(0, r[2] - r[0]), Math.max(0, r[3] - r[1]));
     } else gl.disable(gl.SCISSOR_TEST);
   }
+  // The painter sets this after clearRect has submitted the preceding batch. Text uses
+  // its own program and the actual view transform, as do the canvas fallback and clips.
+  setPan(x, y) {
+    this.panX = x;
+    this.panY = y;
+  }
   upload() {
     const gl = this.gl;
     if (this.target() === false) return false;
     gl.useProgram(this.prog);
     gl.uniform2f(this.uSize, this.fbW, this.fbH);
+    gl.uniform2f(this.uPan, this.panX, this.panY);
     gl.bindVertexArray(this.vao);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
-    gl.bufferData(gl.ARRAY_BUFFER, this.vf.subarray(0, this.nv * 4), gl.STREAM_DRAW);
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.ibo);
-    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, this.ib.subarray(0, this.ni), gl.STREAM_DRAW);
+    const ranges = this.sameRanges;
+    // A full turn usually changes the whole batch. During a pan or a light animation only
+    // a few gaps need writing. Bound the number of updates, and never reuse a buffer that a
+    // clipped repaint or an intervening text draw might have replaced.
+    const resident = this.gpuGen === this.gen - 1 && this.gpuV === this.nv && this.gpuI === this.ni;
+    if (resident && ranges.length <= 4 * 48 && this.sameV > this.nv / 2) {
+      let v = 0;
+      let i = 0;
+      for (let k = 0; k <= ranges.length; k += 4) {
+        const endV = ranges[k] ?? this.nv;
+        const endI = ranges[k + 1] ?? this.ni;
+        // Bridge small islands of unchanged data between writes. The extra bytes
+        // are cheaper than splitting both buffers into two more WebGL calls.
+        if (k < ranges.length && endV > v && (ranges[k + 2] - endV) * 16 + (ranges[k + 3] - endI) * 4 < 8192) continue;
+        if (endV > v) gl.bufferSubData(gl.ARRAY_BUFFER, v * 16, this.vf, v * 4, (endV - v) * 4);
+        if (endI > i) gl.bufferSubData(gl.ELEMENT_ARRAY_BUFFER, i * 4, this.ib, i, endI - i);
+        if (k < ranges.length) {
+          v = ranges[k + 2];
+          i = ranges[k + 3];
+        }
+      }
+    } else {
+      gl.bufferData(gl.ARRAY_BUFFER, this.vf.subarray(0, this.nv * 4), gl.STREAM_DRAW);
+      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, this.ib.subarray(0, this.ni), gl.STREAM_DRAW);
+    }
+    this.gpuGen = this.gen;
+    this.gpuV = this.nv;
+    this.gpuI = this.ni;
     this.stats.verts += this.nv;
   }
   // end the batch so far: recorded with its composite mode and scissor, drawn by submit()
@@ -1758,10 +1801,11 @@ class GpContext {
     this.cmds.push({ kind: 0, start: this.from, mid: this.ni, end: this.ni, blend: this.blendMode, scissor: this.scissor });
     this.from = this.ni;
   }
-  // a part's drawing between runStart and runEnd is one range of the batch, unless it cut the batch (a stencil fill, a
-  // blend mode, text). runEnd gives the range; the next frame's runCopy appends it from the kept batch, moved to its new
+  // A part's drawing between runStart and runEnd is one range of the batch unless text cut it.
+  // runEnd gives the range; the next frame's runCopy appends it from the kept batch, moved to its new
   // place in the vertex list and the depth order, in place of drawing the part again
   runStart() {
+    if (this.globalCompositeOperation !== this.blendMode) this.mode();
     this.rg = this.gen;
     this.rc = this.cmds.length;
     this.rv = this.nv;
@@ -1770,9 +1814,22 @@ class GpContext {
     this.rb = this.blendMode;
   }
   runEnd(out) {
-    if (this.rg !== this.gen || this.rc !== this.cmds.length || this.rb !== "source-over" || this.blendMode !== "source-over" || this.depth > this.rz) {
+    if (this.globalCompositeOperation !== this.blendMode) this.mode();
+    if (this.rg !== this.gen || this.rb !== "source-over" || this.blendMode !== "source-over" || this.depth > this.rz) {
       out.gen = 0;
       return;
+    }
+    // Stencil fills and screened lights are part of this batch too. Keep their ranges relative to the part;
+    // the preceding ordinary draw can include other parts, so reconstruct that one on replay.
+    out.draws = null;
+    for (let k = this.rc; k < this.cmds.length; k++) {
+      const c = this.cmds[k];
+      if (!c.kind && c.blend === "source-over") continue;
+      if (c.start < this.ri || c.scissor) {
+        out.gen = 0;
+        return;
+      }
+      (out.draws ??= []).push({ kind: c.kind, start: c.start - this.ri, mid: c.mid - this.ri, end: c.end - this.ri, blend: c.blend });
     }
     out.gen = this.gen;
     out.v = this.rv;
@@ -1783,7 +1840,7 @@ class GpContext {
     out.dz = this.rz - this.depth;
   }
   runCopy(r) {
-    if (r.gen !== this.gen - 1 || this.lost || this.depth - r.dz < -0.99) return false;
+    if (!r.gen || r.gen !== this.gen - 1 || this.lost || this.depth - r.dz < -0.99) return false;
     this.begin();
     if (this.globalCompositeOperation !== this.blendMode) this.mode();
     if (this.blendMode !== "source-over") return false;
@@ -1807,6 +1864,22 @@ class GpContext {
       else for (let k = 0, from = r.i; k < ni; k++) ib[i + k] = pib[from + k] + by;
       this.nv = v + nv;
       this.ni = i + ni;
+      if (v === r.v && i === r.i && z === r.z) {
+        const ranges = this.sameRanges;
+        const n = ranges.length;
+        if (n && ranges[n - 2] === v && ranges[n - 1] === i) {
+          ranges[n - 2] = this.nv;
+          ranges[n - 1] = this.ni;
+        } else ranges.push(v, i, this.nv, this.ni);
+        this.sameV += nv;
+      }
+      if (r.draws) for (const c of r.draws) {
+        const start = i + c.start;
+        const end = i + c.end;
+        if (this.from < start) this.cmds.push({ kind: 0, start: this.from, mid: start, end: start, blend: this.blendMode, scissor: null });
+        this.cmds.push({ kind: c.kind, start, mid: i + c.mid, end, blend: c.blend, scissor: null });
+        this.from = end;
+      }
     }
     this.depth = z - r.dz;
     r.gen = this.gen;
@@ -1855,6 +1928,8 @@ class GpContext {
       }
     }
     cmds.length = 0;
+    this.sameRanges.length = 0;
+    this.sameV = 0;
     this.nv = 0;
     this.ni = 0;
     this.from = 0;
