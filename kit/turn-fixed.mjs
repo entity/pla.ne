@@ -1030,14 +1030,7 @@ function t3Prepare(data, { unit = 1 } = {}) {
     for (const global of free) looseAt[local.get(global)] = 1;
     const localOf = new Int32Array(runs.length).fill(-1);
     parts.forEach((global, at) => (localOf[global] = at));
-    // every group of the layer has a union (the free parts' pass culls whole groups with it)
-    for (const g of members.keys()) unionOf(g);
-    for (const u of unions) {
-      u.locals = Int32Array.from(u.list, (global) => localOf[global]);
-      u.group = runs[u.list[0]] ? runs[u.list[0]].group : -1;
-    }
-    const groupUnions = unions.filter((u) => !u.sub);
-    return { index, name: layer.name, parts, local, localOf, unions, groupUnions, rest: Int32Array.from(layer.rest ?? t3Ids(layer.parts)), planar, framed, groupPairs, dynamic, free, looseAt, warm: new Map() };
+    return { index, name: layer.name, parts, local, localOf, unions, rest: Int32Array.from(layer.rest ?? t3Ids(layer.parts)), planar, framed, groupPairs, dynamic, free, looseAt, warm: new Map() };
   });
   return { P, data, unit, groups: data.groups, runs, layers };
 }
@@ -3343,7 +3336,7 @@ function t3HullBand(buf, sc, count, lo, hi, out) {
   return n >= 3 ? n : 0;
 }
 
-const t3HullScratch = { tri: new Float64Array(6), triS: new Float64Array(3), band: new Float64Array(2 * 16), seg: new Float64Array(4), lower: new Int32Array(256), upper: new Int32Array(256) };
+const t3HullScratch = { tri: new Float64Array(6), triS: new Float64Array(3), band: new Float64Array(2 * 16), seg: new Float64Array(4), lower: new Int32Array(256), upper: new Int32Array(256), points: [], outline: [] };
 
 // a380 perf (kit-patches.md 19): t3Hull over the projected vertices without an array per vertex. The same monotone
 // chain, the same sort (x, then y, then the vertex index, as the stable sort of the vertex list) and the same 1e-12
@@ -3394,10 +3387,18 @@ function t3HullOf(S, nv, order) {
     while (nu >= 2 && cross(upper[nu - 2], upper[nu - 1], p) <= 1e-12) nu--;
     upper[nu++] = p;
   }
-  const out = new Array(Math.max(0, nl - 1) + Math.max(0, nu - 1));
-  let at = 0;
-  for (let k = 0; k < nl - 1; k++) out[at++] = [S[2 * lower[k]], S[2 * lower[k] + 1], lower[k]];
-  for (let k = 0; k < nu - 1; k++) out[at++] = [S[2 * upper[k]], S[2 * upper[k] + 1], upper[k]];
+  // t3EmitHull copies the path and hull into its frame before the next part. Keep
+  // the working points, including any beyond this shorter outline, for the next one.
+  const out = sc.outline;
+  out.length = nl + nu - 2;
+  for (let k = 0; k < out.length; k++) {
+    const i = k < nl - 1 ? lower[k] : upper[k - nl + 1];
+    const p = sc.points[k] ?? (sc.points[k] = [0, 0, 0]);
+    p[0] = S[2 * i];
+    p[1] = S[2 * i + 1];
+    p[2] = i;
+    out[k] = p;
+  }
   return out;
 }
 
@@ -4085,55 +4086,52 @@ function t3Order(layer, frames, cams, previous, stats, scene) {
   }
   const loose = layer.free;
   if (loose && loose.length) {
-    const isLoose = layer.looseAt;
-    // a380 perf (kit-patches.md 19): a free part is tested only against the parts of groups whose union box meets its
-    // own (a parked cabin meets none), in the same local order as before
-    const unions = layer.groupUnions;
-    const mask = layer._mask && layer._mask.length >= count ? layer._mask : (layer._mask = new Uint8Array(count));
+    // Index the four box edges in 16-unit strips. A prefix of left edges and a suffix of
+    // right edges give all possible overlaps in x. Intersect with y, then check the exact
+    // boxes. Clamping far-away parts to the outer strips can only add candidates.
+    const words = (count + 31) >>> 5;
+    const span = 64 * words;
+    const strip = (x) => Math.max(0, Math.min(63, Math.floor(x / 16))) * words;
+    const bits = layer._bounds ?? (layer._bounds = new Uint32Array(4 * span));
+    bits.fill(0);
+    for (let b = 0; b < count; b++) {
+      const o = 4 * parts[b];
+      const w = b >>> 5;
+      const bit = 1 << (b & 31);
+      bits[strip(bx[o]) + w] |= bit;
+      bits[span + strip(bx[o + 1]) + w] |= bit;
+      bits[2 * span + strip(bx[o + 2] + 0.05) + w] |= bit;
+      bits[3 * span + strip(bx[o + 3] + 0.05) + w] |= bit;
+    }
+    for (let p = words; p < span; p++) {
+      bits[p] |= bits[p - words];
+      bits[span + p] |= bits[span + p - words];
+      const q = 4 * span - 1 - p;
+      bits[q] |= bits[q + words];
+      bits[q - span] |= bits[q - span + words];
+    }
     for (let a = 0; a < loose.length; a++) {
       const i = loose[a];
       const gi = runs[i].group;
+      const li = localOf[i];
       const bi = frames[i].box;
-      let any = false;
-      // (the scan runs over the marked range only: the same local indices in the same order)
-      let lo = 0;
-      let hi = count - 1;
-      if (unions) {
-        lo = count;
-        hi = -1;
-        for (let u = 0; u < unions.length; u++) {
-          const un = unions[u];
-          if (un.group === gi) continue;
-          const B = un.box;
-          if (!(bi[0] < B[2] + 0.05 && B[0] < bi[2] + 0.05 && bi[1] < B[3] + 0.05 && B[1] < bi[3] + 0.05)) continue;
-          const locals = un.locals;
-          for (let q = 0; q < locals.length; q++) {
-            const b = locals[q];
-            // f3-perf (kit-patches.md 43): only the parts whose own box meets this one are marked (the test the scan
-            // made), so the scanned range is theirs: the same edges in the same order
-            if (!t3Overlap(bi, frames[parts[b]].box, -0.05)) continue;
-            mask[b] = 1;
-            if (b < lo) lo = b;
-            if (b > hi) hi = b;
-          }
-          any = true;
+      const left = strip(bi[2] + 0.05);
+      const top = span + strip(bi[3] + 0.05);
+      const right = 2 * span + strip(bi[0]);
+      const bottom = 3 * span + strip(bi[1]);
+      // Lowest bit first preserves the order of both the pair tests and the graph edges.
+      for (let w = 0; w < words; w++) {
+        let mask = bits[left + w] & bits[top + w] & bits[right + w] & bits[bottom + w];
+        while (mask) {
+          const b = 32 * w + 31 - Math.clz32(mask & -mask);
+          mask &= mask - 1;
+          const j = parts[b];
+          if (runs[j].group === gi || (layer.looseAt[b] && j < i) || !t3Overlap(bi, frames[j].box, -0.05)) continue;
+          const s = cross(i, j);
+          if (s < 1e-7 && s > -1e-7) continue;
+          if (s > 0) addEdge(li, b);
+          else addEdge(b, li);
         }
-        if (!any) continue;
-      }
-      for (let b = lo; b <= hi; b++) {
-        if (unions) {
-          if (!mask[b]) continue;
-          mask[b] = 0;
-        }
-        const j = parts[b];
-        if (j === i || runs[j].group === gi) continue;
-        if (isLoose[b] && j < i) continue;
-        if (!unions && !t3Overlap(bi, frames[j].box, -0.05)) continue; // f3-perf: with unions, tested when marked f3-perf end
-        const s = cross(i, j);
-        if (s < 1e-7 && s > -1e-7) continue;
-        const li = local.get(i);
-        if (s > 0) addEdge(li, b);
-        else addEdge(b, li);
       }
     }
   }
@@ -4186,9 +4184,12 @@ function t3Order(layer, frames, cams, previous, stats, scene) {
   checked.fill(0, 0, edges);
   const cycleEdges = layer._cycleEdges && layer._cycleEdges.length >= count + 1 ? layer._cycleEdges : (layer._cycleEdges = new Int32Array(count + 1));
   const cycleFrom = layer._cycleFrom && layer._cycleFrom.length >= count + 1 ? layer._cycleFrom : (layer._cycleFrom = new Int32Array(count + 1));
+  // Breaking a cycle only removes edges. A completed search (mark 2) cannot reach
+  // a cycle later in this sort. Revisit only the unfinished stack, in the same order.
+  mark.fill(0, 0, count);
+  let root = 0;
   const breakCycle = () => {
-    mark.fill(0, 0, count);
-    for (let root = 0; root < count; root++) {
+    for (; root < count; root++) {
       if (done[root] || mark[root]) continue;
       let top = 0;
       stack[top++] = root;
@@ -4211,19 +4212,16 @@ function t3Order(layer, frames, cams, previous, stats, scene) {
           // 0.1 px pad, so a pair that really overlaps keeps its edge (blg.keel over skin.fair.r.link by 0.077 px at orbit
           // 287.5 lost its correct planar edge to the pad while the cycle had truly apart edges to drop)
           let n = 0;
-          let x = v;
           let edge = e;
-          for (;;) {
+          for (let level = top - 1; level >= 0; level--) {
+            const x = stack[level];
             cycleEdges[n] = edge;
             cycleFrom[n] = x;
             n++;
             if (x === w) break;
             edge = via[x];
-            let from = -1;
-            for (let s = 0; s < top; s++) if (stack[s] === x) from = s > 0 ? stack[s - 1] : -1;
-            if (from < 0) break;
-            x = from;
           }
+          for (let level = 0; level < top; level++) mark[stack[level]] = 0;
           // a380 full audit after fix round 2 (kit-patches.md 41): a middle tier between them, the pairs whose frames only
           // touch (a gap within 1e-4 units of 0, a shared screen edge: zero area), so a cycle through a touching pair and a
           // real sub-pixel overlap drops the touching edge and keeps the overlap's (orbit 165: wings.l.le.gout.a only
@@ -4647,7 +4645,7 @@ function t3Mount(stage, data, { onHold = null, onFrame = null, follow = null, pa
     const scaled = lastUnit !== unit;
     const fading = lastDetail !== detail;
     let emitted = 0;
-    let detailOnly = 0;
+    let appearanceOnly = 0;
     emittedList.length = 0;
     let shifted = 0;
     for (const run of scene.runs) {
@@ -4669,10 +4667,12 @@ function t3Mount(stage, data, { onHold = null, onFrame = null, follow = null, pa
       const back = parked[run.index] === 1;
       parked[run.index] = 0;
       const renew = scaled && t3ByUnit(run);
-      const changed = fresh || back || renew || (g >= 0 ? !samePose(poses[g], lastPoses[g]) : false);
+      const poseChanged = fresh || back || (g >= 0 && !samePose(poses[g], lastPoses[g]));
       const redrawDetail = fading && run.hasDetail;
-      if (!changed && !redrawDetail) continue;
-      if (!changed) detailOnly++;
+      if (!poseChanged && !renew && !redrawDetail) continue;
+      // The round and lathe outlines use the projection alone. A new zoom samples their
+      // shading and seams more finely, but only a ball's sampled limb also changes its hull.
+      if (!poseChanged && !(renew && run.kind === "ball")) appearanceOnly++;
       const domRun = snapshotting || domLayer[run.layer];
       const cam = g >= 0 ? cams[g] : cams.world;
       const f = frames[run.index];
@@ -4716,8 +4716,7 @@ function t3Mount(stage, data, { onHold = null, onFrame = null, follow = null, pa
     // previous one (it depends only on the frames and the poses), so it is not solved again
     // (a380 follow-up r1: the mount's own first render is at the data's rest values, whose order the build solved and
     // stored as layer.rest: it is not solved again, 200 ms on a phone at 4x CPU)
-    // Lines fading back in after a drag change the drawing but leave every hull in the same place.
-    const still = (atRest && !snapshotting) || (!fresh && !snapshotting && emitted === detailOnly && shifted === 0 && !itemDirty);
+    const still = (atRest && !snapshotting) || (!fresh && !snapshotting && emitted === appearanceOnly && shifted === 0 && !itemDirty);
     atRest = false;
     itemDirty = false;
     stats.reordered = still ? 0 : 1;
@@ -4775,7 +4774,16 @@ function t3Mount(stage, data, { onHold = null, onFrame = null, follow = null, pa
   };
   // r2-perf (kit-patches.md 36): the canvas painter's visible rectangle (kit units), or null (every run in full)
   let cullRect = null;
+  // When the next zoom is known with the pose, sample the round parts once at the new
+  // scale. A view change on its own still goes through setUnit and renders immediately.
+  const rescale = (next) => {
+    if (Math.abs(next - unit) < 1e-6) return false;
+    for (const run of scene.runs) if (t3ByUnit(run)) t3ScaleRun(run, scene.P, next);
+    scene.unit = unit = next;
+    return true;
+  };
   const set = (next, options) => {
+    if (options?.unit > 0) rescale(options.unit);
     if (options && options.detail !== undefined) detail = Math.max(0, Math.min(1, options.detail));
     if (typeof next === "number") {
       const g = data.groups.find((group) => group.kind === "turn");
@@ -4861,13 +4869,7 @@ function t3Mount(stage, data, { onHold = null, onFrame = null, follow = null, pa
     hide: (mask) => {
       hidden = numeric ? mask : null;
     },
-    setUnit: (next) => {
-      if (Math.abs(next - unit) < 1e-6) return null;
-      // At each quarter octave, update only the round parts' sampling. Their world geometry stays the same.
-      for (const run of scene.runs) if (t3ByUnit(run)) t3ScaleRun(run, scene.P, next);
-      scene.unit = unit = next;
-      return render();
-    },
+    setUnit: (next) => rescale(next) ? render() : null,
     angleAt,
     get values() {
       return { ...values };

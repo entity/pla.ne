@@ -911,6 +911,19 @@ const GOV_SLOW = 26; // ms a frame: under about 38 fps
 const GOV_STEP = 12; // slow frames in a row before a step down
 const GOV_PROBE = 30; // frames measured after a step down (the first 6 skipped: the resize and the lines' fade)
 const GOV_HOLD = 1800; // frames a step that did not pay is not tried again
+// Infer a fast display from real animation callbacks (never a manual tick). Keep the evidence
+// through a busy turn, but let it expire if the window moves to a slower display.
+let fastSamples = 0;
+let fastUntil = 0;
+let fastHold = 0;
+function observeRefresh(now, intervalMs) {
+  if (intervalMs >= 3 && intervalMs <= 10) {
+    if (++fastSamples >= 8) {
+      fastUntil = now + 3000;
+      fastSamples = 0;
+    }
+  } else if (fastSamples > 0) fastSamples--;
+}
 function governFrame(intervalMs) {
   if (GOV.force !== null) {
     GOV.level = Math.max(0, Math.min(GOV_LEVELS.length - 1, GOV.force));
@@ -921,6 +934,7 @@ function governFrame(intervalMs) {
     return;
   }
   if (!(intervalMs > 0 && intervalMs < 1000)) return; // a stall or a wake, not a frame
+  if (fastHold > 0) fastHold--;
   if (GOV.capFor > 0 && --GOV.capFor === 0) GOV.cap = GOV_LEVELS.length - 1;
   if (GOV.probe > 0) {
     GOV.probe--;
@@ -929,14 +943,22 @@ function governFrame(intervalMs) {
     if (GOV.probe === 0 && !(GOV.ema < 0.9 * GOV.before)) {
       GOV.steps.push(`${GOV.level}: ${GOV.before.toFixed(1)} → ${GOV.ema.toFixed(1)} ms, undone`);
       GOV.level--;
-      GOV.cap = GOV.level;
-      GOV.capFor = GOV_HOLD;
+      // A failed early trial must not block the regular fallback if the load later rises.
+      if (GOV.before <= GOV_SLOW) fastHold = GOV_HOLD;
+      else {
+        GOV.cap = GOV.level;
+        GOV.capFor = GOV_HOLD;
+      }
     } else if (GOV.probe === 0) GOV.steps.push(`${GOV.level}: ${GOV.before.toFixed(1)} → ${GOV.ema.toFixed(1)} ms, kept`);
     if (GOV.steps.length > 20) GOV.steps.shift();
     return;
   }
   GOV.ema = GOV.ema ? 0.8 * GOV.ema + 0.2 * intervalMs : intervalMs;
-  GOV.slow = GOV.ema > GOV_SLOW ? GOV.slow + 1 : 0;
+  // On a high-refresh screen a sustained 12.5 ms is already 1.5 frames at 120 Hz.
+  // Only try the first (2x to 1.5x) raster step early, and only if it saves pixels.
+  // The usual probe must still demonstrate a 10% gain. Keep all line detail.
+  const fast = GOV.level === 0 && !fastHold && last < fastUntil && canvas?.ratio > GOV_LEVELS[1].ratio;
+  GOV.slow = GOV.ema > (fast ? 12.5 : GOV_SLOW) ? GOV.slow + 1 : 0;
   if (GOV.slow >= GOV_STEP && GOV.level < GOV.cap) {
     GOV.before = GOV.ema;
     GOV.level++;
@@ -2020,19 +2042,28 @@ function transitTurn(dt) {
     else transit = null;
   }
 }
+// Zoom depends only on the clock. The centre needs the new pose's anchor.
+function transitZoom(T) {
+  if (T.t < T.dOut) {
+    const a = Math.log(T.zFrom);
+    return Math.exp(a + (Math.log(T.zMid) - a) * smootherStep(T.t / T.dOut));
+  }
+  const elapsed = T.t - T.dOut - T.dTurn;
+  if (elapsed < 0) return T.zMid;
+  const a = Math.log(T.zMid);
+  const x = T.dIn > 0 ? smootherStep(elapsed / T.dIn) : 1;
+  return Math.exp(a + (Math.log(T.to.zoom) - a) * x);
+}
 /** The transit's zoom and centre now: [zoom, cx, cy]. */
-function transitView(T) {
+function transitView(T, z) {
   const lerp = (a, b, x) => a + (b - a) * x;
   const from = T.from ? viewCentre(T.from) ?? T.c0 : T.c0;
   const to = viewCentre(T.to) ?? from;
   if (T.t < T.dOut) {
     // from where the window is (a change during a change) onto the old view's anchor, zooming out
     const x = smootherStep(T.t / T.dOut);
-    return [Math.exp(lerp(Math.log(T.zFrom), Math.log(T.zMid), x)), lerp(T.c0[0], from[0], x), lerp(T.c0[1], from[1], x)];
+    return [z, lerp(T.c0[0], from[0], x), lerp(T.c0[1], from[1], x)];
   }
-  const elapsed = T.t - T.dOut - T.dTurn;
-  const x = T.dIn > 0 ? smootherStep(elapsed / T.dIn) : 1;
-  const z = elapsed < 0 ? T.zMid : Math.exp(lerp(Math.log(T.zMid), Math.log(T.to.zoom), x));
   if (T.aim < 1) {
     // Ease the remaining offset in screen pixels so zooming never pushes the anchor away.
     const left = (1 - T.aim) * Math.min(1, T.zMid / z);
@@ -2246,11 +2277,12 @@ function composeOffset() {
   return clamp(off, 0, COMPOSE_MAX);
 }
 const STAGE_OVERSCALE = 1.15; // fu/f4-interaction: a380.css's narrow-layout stage width (115%)
-function applyView(dt, calm) {
+const stageZoom = (zoom) => Math.max(1, compact ? zoom / STAGE_OVERSCALE : zoom);
+function applyView(dt, calm, pathZoom) {
   let zoom = 1;
   let cx = VB.w / 2;
   let cy = VB.h / 2 + composeOffset();
-  if (inspect) {
+  if (inspect && !transit) {
     const v = inspect.view;
     zoom = v.zoom;
     const c = viewCentre(v);
@@ -2258,7 +2290,7 @@ function applyView(dt, calm) {
   }
   if (transit && inspect) {
     // the view change's own path (inspectStep): no spring, so nothing lags the turn
-    const [z, x, y] = transitView(transit);
+    const [z, x, y] = transitView(transit, pathZoom);
     env.zoom.x = z;
     env.cx.x = x;
     env.cy.x = y;
@@ -2287,7 +2319,7 @@ function applyView(dt, calm) {
   // margin; zoomed into a view that crop fell on the subject (review: the Cockpit's side windshield frames ran off the
   // plate). The window zooms 1.15x less there, so a view shows what it shows on a wide card. pv.zoom (the views' fades)
   // keeps the view's own zoom. Continuous: 1x until the zoom passes 1.15
-  const z = Math.max(1, compact ? env.zoom.x / STAGE_OVERSCALE : env.zoom.x);
+  const z = stageZoom(env.zoom.x);
   pv.zoom = Math.max(1, env.zoom.x);
   // keep the zoomed window inside the plate (no empty margin beyond the viewBox edges)
   const hw = VB.w / (2 * z);
@@ -2342,6 +2374,7 @@ function wake() {
   if (!frame && visible && !warming) frame = requestAnimationFrame(tick);
 }
 function tick(now) {
+  if (frame && last && !toolTurn) observeRefresh(now, now - last);
   frame = 0;
   // dt is clamped for stability only (a tab returning from the background), not to 1/30 s: below 30 fps the figure
   // kept its timeline only at 30 fps and ran in slow motion. The model substeps at ≤ 1/30 model-s anyway (§7.1)
@@ -2621,11 +2654,15 @@ function tick(now) {
     controller.hide(sealed ? stowedRuns : null);
     toolTurn = true; // drawn now, whatever moved
   }
+  const pathZoom = transit && inspect ? transitZoom(transit) : null;
   if ((changed || toolTurn) && (!half || frameIndex % 2 === 0)) {
     setRan = true;
     own = true;
     const t0 = performance.now();
-    controller.set(values, { detail: env.detail.x });
+    // Crossing a sampling boundary during Inspect used to draw all the round parts
+    // twice, once for the turn and again for the zoom a few lines later in applyView.
+    const unit = pathZoom !== null ? canvas?.unitAtZoom?.(stageZoom(pathZoom)) : undefined;
+    controller.set(values, { detail: env.detail.x, unit });
     lastDetail = env.detail.x; // f3-perf f3-perf end
     lastSetMs = performance.now() - t0;
     if (!inspect) measureFigureTop(); // the composition follows the pose (applyView)
@@ -2653,7 +2690,7 @@ function tick(now) {
   // f3-perf end
   // Inspect: the view follows its centre each frame
   if (!skipped) { // f3-perf
-    applyView(viewDt, calm);
+    applyView(viewDt, calm, pathZoom);
     viewDt = 0; // f3-perf
   } // f3-perf
   // 6. deck every frame
