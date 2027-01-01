@@ -15,6 +15,7 @@
 const GP_TOL = 0.2; // flattening tolerance in device px
 const GP_TOL_PEN = 0.3; // a round join's or cap's arc (inside the stroke's own anti-aliasing)
 const GP_THIN = 1; // device px: a stroke thinner than this is drawn this wide at less alpha (as Skia draws a thin one)
+const GP_RESTART = 0xffffffff; // WebGL2's fixed strip restart index for UNSIGNED_INT
 // unit circles of n segments (a dot is a full circle: thousands a frame)
 const gpCircles = [];
 function gpCircle(n) {
@@ -809,7 +810,7 @@ class GpContext {
       if (ly && fy && ly !== fy) cy++;
       if (cx > 2 || cy > 2) convex = false;
     }
-    this.room(m, 3 * m);
+    this.room(m, convex ? 2 * m : 4 * m);
     const base = this.nv;
     {
       const vf = this.vf;
@@ -827,11 +828,16 @@ class GpContext {
       this.stats.convex++;
       const ib = this.ib;
       let n = this.ni;
-      for (let k = 1; k + 1 < m; k++) {
-        ib[n] = base;
-        ib[n + 1] = base + k;
-        ib[n + 2] = base + k + 1;
-        n += 3;
+      // Keep the fan's triangles even on almost edge-on faces. Repeating
+      // the centre between outer vertices adds only zero-area triangles.
+      ib[n++] = GP_RESTART;
+      ib[n++] = base + 1;
+      ib[n++] = base + 2;
+      ib[n++] = base;
+      if (m > 3) ib[n++] = base + 3;
+      for (let k = 4; k < m; k++) {
+        ib[n++] = base;
+        ib[n++] = base + k;
       }
       this.ni = n;
       return true;
@@ -873,20 +879,20 @@ class GpContext {
         sum += v;
       }
       if (good && Math.abs(sum - area * s) <= 1e-6 * sum) {
-        this.room(0, n);
-        const ib = this.ib;
-        let ni = this.ni;
-        for (let k = 0; k < n; k++) ib[ni++] = base + t[k];
-        this.ni = ni;
+        for (let k = 0; k < n; k += 3) this.t3(base + t[k], base + t[k + 1], base + t[k + 2]);
         return true;
       }
     }
     const ni0 = this.ni;
     const ok = this.earClip(idx, m, base);
     // (collinear points dropped: fewer triangles, not kept)
-    if (ok && this.ni - ni0 === n) {
+    if (ok && this.ni - ni0 === 4 * (m - 2)) {
       const t = old && old.m === m ? old.t : new Uint16Array(n);
-      for (let k = 0; k < n; k++) t[k] = this.ib[ni0 + k] - base;
+      for (let k = 0, i = ni0; k < n; k += 3, i += 4) {
+        t[k] = this.ib[i + 1] - base;
+        t[k + 1] = this.ib[i + 2] - base;
+        t[k + 2] = this.ib[i + 3] - base;
+      }
       kept[at] = { m, t };
     } else kept[at] = null;
     return ok;
@@ -950,7 +956,7 @@ class GpContext {
         }
       }
       if (ear) {
-        this.tri(base + p, base + k, base + q);
+        this.t3(base + p, base + k, base + q);
         next[p] = q;
         prev[q] = p;
         left--;
@@ -979,7 +985,7 @@ class GpContext {
         }
       }
     }
-    this.tri(base + prev[k], base + k, base + next[k]);
+    this.t3(base + prev[k], base + k, base + next[k]);
     return true;
   }
   // a fill the triangles cannot express (holes, self-intersection, an even-odd overlap): stencil then cover
@@ -1203,13 +1209,30 @@ class GpContext {
     this.vu[i + 3] = this.penCol;
     return this.nv++;
   }
+  // An isolated join or ear starts a fresh strip. Stencil passes still
+  // use tri() and TRIANGLES because winding determines the stencil count.
   t3(i, j, k) {
     const ib = this.ib;
     const n = this.ni;
-    ib[n] = i;
-    ib[n + 1] = j;
-    ib[n + 2] = k;
-    this.ni = n + 3;
+    ib[n] = GP_RESTART;
+    ib[n + 1] = i;
+    ib[n + 2] = j;
+    ib[n + 3] = k;
+    this.ni = n + 4;
+  }
+  // A strip can continue at a shared miter. Its last two vertices are
+  // already the next segment's first pair. Keep the same p-r diagonal.
+  quad(p, q, r, t, extend) {
+    const ib = this.ib;
+    let n = this.ni;
+    if (!extend) {
+      ib[n++] = GP_RESTART;
+      ib[n++] = q;
+      ib[n++] = p;
+    }
+    ib[n++] = r;
+    ib[n++] = t;
+    this.ni = n;
   }
   // segments a round join or cap of half width hw needs for `sweep` radians (device tolerance; pen scale ps)
   arcSteps(hw, sweep, ps) {
@@ -1239,13 +1262,12 @@ class GpContext {
     const y0 = ay - uy * e;
     const x1 = bx + ux * e;
     const y1 = by + uy * e;
-    this.room(4, 6);
+    this.room(4, 5);
     const p = this.pv(x0 + nx, y0 + ny);
     const q = this.pv(x0 - nx, y0 - ny);
     const r = this.pv(x1 - nx, y1 - ny);
     const t = this.pv(x1 + nx, y1 + ny);
-    this.t3(p, q, r);
-    this.t3(p, r, t);
+    this.quad(p, q, r, t, false);
   }
   strokeLine(xs, ys, o, n, closed, hw, col, z, inv) {
     this.penInv = inv !== null && inv !== undefined;
@@ -1280,16 +1302,15 @@ class GpContext {
         // a zero-length subpath with a round or square cap draws its cap (as Chrome's canvas does)
         if (cap === "round") {
           const k = this.arcSteps(hw, 2 * Math.PI, ps);
-          this.room(k + 2, 3 * k);
+          this.room(k + 2, 4 * k);
           this.fan(X[0], Y[0], hw, 1, 0, 2 * Math.PI, k);
         } else {
-          this.room(4, 6);
+          this.room(4, 5);
           const a = this.pv(X[0] - hw, Y[0] - hw);
           const b = this.pv(X[0] + hw, Y[0] - hw);
           const c = this.pv(X[0] + hw, Y[0] + hw);
           const d = this.pv(X[0] - hw, Y[0] + hw);
-          this.t3(a, b, c);
-          this.t3(a, c, d);
+          this.quad(a, b, c, d, false);
         }
       }
       return;
@@ -1309,7 +1330,7 @@ class GpContext {
       LN[i] = l;
     }
     const roundK = join === "round" || cap === "round" ? this.arcSteps(hw, Math.PI, ps) : 0;
-    this.room(segs * 4 + m * (6 + roundK) + 2 * (roundK + 2), segs * 6 + m * 3 * (2 + roundK) + 6 * (roundK + 1));
+    this.room(segs * 4 + m * (6 + roundK) + 2 * (roundK + 2), segs * 5 + m * 4 * (2 + roundK) + 8 * (roundK + 1));
     const square = !closed && cap === "square";
     const QI = this.sqi;
     const PI = this.spi;
@@ -1347,7 +1368,8 @@ class GpContext {
       PI[2 * v] = this.pv(X[v] + mx, Y[v] + my);
       PI[2 * v + 1] = this.pv(X[v] - mx, Y[v] - my);
     }
-    const strip = (v) => (closed || (v > 0 && v < m - 1)) && PI[2 * v] >= 0;
+    // Open ends never share a miter. Clear their slots in the reused array.
+    if (!closed) PI[0] = PI[2 * (m - 1)] = -1;
     for (let i = 0; i < segs; i++) {
       const j = i + 1 === m ? 0 : i + 1;
       const nx = NX[i] * hw;
@@ -1356,7 +1378,7 @@ class GpContext {
       let q;
       let r;
       let t;
-      if (strip(i)) {
+      if (PI[2 * i] >= 0) {
         p = PI[2 * i];
         q = PI[2 * i + 1];
       } else {
@@ -1369,7 +1391,7 @@ class GpContext {
         p = this.pv(ax + nx, ay + ny);
         q = this.pv(ax - nx, ay - ny);
       }
-      if (strip(j)) {
+      if (PI[2 * j] >= 0) {
         t = PI[2 * j];
         r = PI[2 * j + 1];
       } else {
@@ -1382,8 +1404,7 @@ class GpContext {
         r = this.pv(bx - nx, by - ny);
         t = this.pv(bx + nx, by + ny);
       }
-      this.t3(p, q, r);
-      this.t3(p, r, t);
+      this.quad(p, q, r, t, i > 0 && PI[2 * i] >= 0);
       // the quad's corners: start +, start -, end +, end -
       QI[4 * i] = p;
       QI[4 * i + 1] = q;
@@ -1861,7 +1882,10 @@ class GpContext {
       const pib = this.pib;
       const by = v - r.v;
       if (by === 0) ib.set(pib.subarray(r.i, r.i + ni), i);
-      else for (let k = 0, from = r.i; k < ni; k++) ib[i + k] = pib[from + k] + by;
+      else for (let k = 0, from = r.i; k < ni; k++) {
+        const index = pib[from + k];
+        ib[i + k] = index === GP_RESTART ? index : index + by;
+      }
       this.nv = v + nv;
       this.ni = i + ni;
       if (v === r.v && i === r.i && z === r.z) {
@@ -1906,7 +1930,7 @@ class GpContext {
             this.scissorNow();
           }
           if (c.kind === 0) {
-            gl.drawElements(gl.TRIANGLES, c.end - c.start, gl.UNSIGNED_INT, c.start * 4);
+            gl.drawElements(gl.TRIANGLE_STRIP, c.end - c.start, gl.UNSIGNED_INT, c.start * 4);
             this.stats.draws++;
           } else this.drawStencil(c.start, c.mid, c.end, c.kind === 2);
         }
