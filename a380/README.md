@@ -336,6 +336,7 @@ The standalone pages use the same runtime with one theme and its compressed payl
 
 With the built site running locally, `node a380/tools/site-check.mjs --interactions http://127.0.0.1:8741/`
 checks Inspect, early theme selection, cancellation, deck clipping and recovery from a failed switch in one headless tab.
+It also drags the aircraft and checks that the next frame uses the new pointer angle.
 
 ### Measured: the theme switch (2026-10-12, forge, Radeon 8060S through ANGLE GL, headless Chrome)
 

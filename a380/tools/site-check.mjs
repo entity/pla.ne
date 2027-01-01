@@ -342,6 +342,7 @@ async function checkInteractions() {
       const replayed = draw(cached);
       gp.runCopy = undefined;
       assert(draw(fresh) > replayed, "camera pan did not reuse any drawing");
+      assert(gl.getError() === gl.NO_ERROR, "WebGL error drawing the upper deck");
       // Moving in the vertex shader rounds a few edge samples differently from
       // transforming in JS. A misplaced part or a stale buffer changes whole regions.
       let different = 0;
@@ -442,6 +443,33 @@ async function checkInteractions() {
   return (canvas?.painter ?? "canvas") + " painter, " + (glInfo?.ok ? "WebGL lights" : "fallback lights");
 }
 
+// Use native capture. Sample both angles when their events arrive so a
+// still-settling camera doesn't change the expected turn between events.
+async function checkDrag(b) {
+  const [x, to, y] = await b.evaluate(`(() => {
+    const { controller, pv } = window.__a380;
+    const stage = document.querySelector(".a3-stage");
+    const r = stage.getBoundingClientRect();
+    const angle = e => controller.angleAt(e.clientX, e.clientY, 0, "air");
+    stage.addEventListener("pointerdown", e => {
+      const start = pv.turn;
+      const from = angle(e);
+      stage.addEventListener("pointermove", move => {
+        const target = start + angle(move) - from;
+        window.__dragFrame = new Promise(done => requestAnimationFrame(() =>
+          done(Math.abs(target - start) > 1.5 && Math.abs(controller.values.air - target) < 1e-6)));
+      }, { once: true });
+    }, { once: true });
+    return [r.left + r.width * 0.3, r.left + r.width * 0.65, r.top + r.height * 0.7];
+  })()`);
+  const mouse = (type, x, buttons) => b.send("Input.dispatchMouseEvent", { type, x, y, button: "left", buttons, clickCount: type === "mouseMoved" ? 0 : 1 });
+  await mouse("mousePressed", x, 1);
+  await mouse("mouseMoved", to, 1);
+  const followed = await b.evaluate("window.__dragFrame");
+  await mouse("mouseReleased", to, 0);
+  if (!followed) throw new Error("aircraft did not follow the pointer on the next frame");
+}
+
 async function interactions(url) {
   const b = await open();
   try {
@@ -460,7 +488,10 @@ async function interactions(url) {
     for (let i = 0; i < 300 && !(await b.evaluate("window.__early")); i++) await new Promise((done) => setTimeout(done, 50));
     const { result } = await b.send("Runtime.evaluate", { expression: `(${checkInteractions})()`, awaitPromise: true, returnByValue: true });
     if (result?.exceptionDetails || !result?.result?.value) failures.push(result?.exceptionDetails?.exception?.description || "interaction check did not run");
-    else console.log(`Inspect, theme cancellation, recovery and retry passed (${result.result.value})`);
+    else {
+      await checkDrag(b);
+      console.log(`Inspect, theme cancellation, recovery, retry and dragging passed (${result.result.value})`);
+    }
     failures.push(...b.problems.filter((p) => !p.includes("site-check simulated handoff failure")));
   } finally {
     await b.close();

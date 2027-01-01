@@ -1027,8 +1027,8 @@ Anchors: anything on a sub-group (gear, doors, flaps) is anchored each frame wit
 
 ### 7.2 Pointer
 
-- **Drag on empty stage** turns `air`, through `controller.angleAt`. Capture after 1.5°, follow with τ 0.12 s, and
-  keep turning with inertia that decays with τ 1.2 s. `touch-action: pan-y`.
+- **Drag on empty stage** turns `air` through `controller.angleAt`. Capture after 1.5°. Each frame uses the latest
+  pointer angle, including the last sample before release. Flick inertia decays with τ 1.2 s. `touch-action: pan-y pinch-zoom`.
 - **Hover** (fine pointers) and **tap** (coarse pointers) pick the topmost airframe part under the pointer:
   - the pick tests the controller's per-frame projected hulls in reverse paint order (the same data as the ID mask);
   - the readout shows the part's `ctx.label`;
@@ -1180,7 +1180,8 @@ One `tick(now)` does, in order:
 2. tour, input and inspect targets;
 3. substep the model;
 4. channels;
-5. `follow`, then `controller.set` only if a group value changed (half rate: on alternate frames above 14 ms);
+5. `follow`, then `controller.set` if a group value changed. Above 14 ms the loop can skip alternate poses.
+   A fresh drag sample, an Inspect view, reduced motion or a tool turn always gets its frame.
 6. deck scroll, set mix, shadow and wheels, every frame;
 7. GL refresh and draw;
 8. `vary` alphas, then `canvas.paint`;

@@ -147,6 +147,7 @@ const controller = await (TURN.mountAsync ?? TURN.mount)(stage, DATA.turn, { // 
       const air = c.values.air;
       if (typeof air === "number" && Math.abs(air - pv.turn) > 1e-9) {
         pv.turn = air;
+        dragTarget = null;
         turnTarget = null;
         toolTurn = true;
         // the vary alphas (nav sectors, the lit panes, fades) follow the tool's turn before the tool reads the page:
@@ -1417,46 +1418,56 @@ for (const b of legendButtons) {
 // pointer: drag to turn with inertia (DESIGN §7.2); picking and click actions are I's
 // ---------------------------------------------------------------------------------------------
 let drag = null;
+let dragTarget = null; // newest sample, even if the pointer lifts before the next frame
 let omega = 0; // deg/s, inertia
 const OMEGA_MAX = 240; // fu/r2-interaction: deg/s at release (sort review: a 330°/s flick coasted 374°)
 let turnTarget = null;
 stage.style.touchAction = "pan-y pinch-zoom"; // fu/f3-interaction: a pinch zooms the page, never stuck
 stage.addEventListener("pointerdown", (e) => {
-  if (e.button !== 0) return;
-  drag = { id: e.pointerId, start: controller.angleAt(e.clientX, e.clientY, 0, "air"), from: pv.turn, captured: false, last: performance.now(), lastTurn: pv.turn };
+  if (e.button !== 0 || !e.isPrimary || drag?.captured) return;
+  const from = dragTarget ?? pv.turn;
+  drag = { id: e.pointerId, start: controller.angleAt(e.clientX, e.clientY, 0, "air"), from, captured: false, last: e.timeStamp, lastTurn: from, speed: 0 };
 });
-stage.addEventListener("pointermove", (e) => {
+function moveDrag(e) {
   if (!drag || e.pointerId !== drag.id) return;
+  if (drag.x === e.clientX && drag.y === e.clientY) return;
   const a = controller.angleAt(e.clientX, e.clientY, 0, "air");
   const d = a - drag.start;
   if (!drag.captured && Math.abs(d) > 1.5) {
     drag.captured = true;
     stage.setPointerCapture(e.pointerId);
+    omega = 0;
+    turnTarget = null;
     hold("drag");
     endTransit(); // the reader turns: the zoom eases to the view from where it is
   }
   if (drag.captured) {
-    turnTarget = drag.from + d;
-    const now = performance.now();
-    const dt = Math.max(1e-3, (now - drag.last) / 1000);
+    dragTarget = drag.from + d;
+    // The renderer can deliver two moves back to back. Use their input
+    // timestamps so time spent drawing never turns a slow drag into a flick.
+    const dt = Math.max(1e-3, (e.timeStamp - drag.last) / 1000);
     // fu/f3-interaction: the flick's speed is smoothed over time (τ 50 ms), not per event: 0.3 a move was 0.3 per 16 ms on
     // a 60 Hz pointer and the same share per 4 ms on a 240 Hz pen or touch screen (a flick's coast depended on the rate)
     const share = 1 - Math.exp(-dt / 0.05);
-    omega += share * ((turnTarget - drag.lastTurn) / dt - omega);
-    drag.last = now;
-    drag.lastTurn = turnTarget;
+    drag.speed += share * ((dragTarget - drag.lastTurn) / dt - drag.speed);
+    drag.last = e.timeStamp;
+    drag.lastTurn = dragTarget;
+    drag.x = e.clientX;
+    drag.y = e.clientY;
     wake();
   }
-});
+}
+stage.addEventListener("pointermove", moveDrag);
 const endDrag = (e) => {
   if (!drag || e.pointerId !== drag.id) return;
+  const released = drag.captured && e.type === "pointerup";
+  const recent = e.timeStamp - drag.last < 80;
+  if (released) moveDrag(e);
   // fu/f3-interaction: a cancel (the browser took the gesture: a pinch, a vertical page scroll) never flicks
-  if (drag.captured && !still.matches && e.type !== "pointercancel" && performance.now() - drag.last < 80) {
-    turnTarget = null;
-    omega = clamp(omega, -OMEGA_MAX, OMEGA_MAX); // fu/r2-interaction: a flick coasts at most about 290° (τ 1.2 s)
+  if (released && recent && !still.matches) {
+    omega = clamp(drag.speed, -OMEGA_MAX, OMEGA_MAX); // fu/r2-interaction: a flick coasts at most about 290° (τ 1.2 s)
   } else omega = 0;
   if (!drag.captured) {
-    omega = 0;
     // a click (or a tap) that did not turn the stage more than 1.5°: name the part, and run its action on a click
     // with a fine pointer or on a second tap of the same part with a coarse one
     if (e.type === "pointerup") {
@@ -1486,9 +1497,14 @@ const endDrag = (e) => {
   }
   drag = null;
   wake();
+  if (released) queueHover(e);
 };
 stage.addEventListener("pointerup", endDrag);
 stage.addEventListener("pointercancel", endDrag);
+stage.addEventListener("lostpointercapture", (e) => {
+  // A touch can transfer implicit capture from a child to the stage.
+  if (e.target === stage) endDrag(e);
+});
 
 // ---------------------------------------------------------------------------------------------
 // keyboard (DESIGN §7.3)
@@ -1920,14 +1936,13 @@ const showLabel = (name) => {
 };
 let pickQueued = null;
 let hoverAt = null; // the fine pointer's last position over the stage: re-picked while the stage moves under it
-stage.addEventListener("pointermove", (e) => {
-  if (drag && drag.captured) return;
+function queueHover(e) {
   if (e.pointerType !== "mouse" && e.pointerType !== "pen") return;
   hoverAt = { x: e.clientX, y: e.clientY };
-  if (pickQueued) return;
+  if (drag?.captured || pickQueued) return;
   pickQueued = requestAnimationFrame(() => {
     pickQueued = null;
-    if (!hoverAt) return;
+    if (!hoverAt || drag?.captured) return;
     const name = pickAt(hoverAt.x, hoverAt.y);
     // hovering a part is input: the tour holds (motion.md, "Idle tour"), and resumes 30 s after the last input
     if (name && hold("hover")) wake();
@@ -1936,8 +1951,10 @@ stage.addEventListener("pointermove", (e) => {
       showLabel(name);
     }
   });
-});
-stage.addEventListener("pointerleave", () => {
+}
+stage.addEventListener("pointermove", queueHover);
+stage.addEventListener("pointerleave", (e) => {
+  if (drag && !drag.captured && e.pointerId === drag.id) drag = null;
   hoverAt = null;
   showLabel(null);
 });
@@ -2168,6 +2185,7 @@ Object.assign(A3.inspect, { step: (dir, id) => (inspectStep(dir, id), wake()), l
 A3.tick = (turn) => {
   if (typeof turn !== "number") return wake();
   pv.turn = turn;
+  dragTarget = null;
   turnTarget = null;
   omega = 0;
   if (frame) cancelAnimationFrame(frame);
@@ -2392,6 +2410,8 @@ function tick(now) {
   last = now;
   const calm = still.matches;
   // 2. tour, input targets
+  const directTurn = dragTarget;
+  dragTarget = null;
   if (pv.mode === "tour" && !calm && !pv.seek) {
     pv.tourT = Math.min(pv.tourT + dt, F.LOOP - 1e-3);
     const want = F.turnOfBearing(F.tourBearing(pv.tourT));
@@ -2410,6 +2430,10 @@ function tick(now) {
     transitTurn(dt);
     turnTarget = null;
     omega = 0;
+  } else if (directTurn !== null) {
+    // Follow the pointer in this frame. The 120 ms easing belongs to key
+    // commands and automatic turns. Coast only after drawing the release.
+    pv.turn = directTurn;
   } else if (turnTarget !== null) {
     const k = calm ? 1 : 1 - Math.exp(-dt / 0.12);
     pv.turn += (turnTarget - pv.turn) * k;
@@ -2636,11 +2660,11 @@ function tick(now) {
     if (e !== BASE_ELEVATION || (lastValues && lastValues.$elevation !== undefined && lastValues.$elevation !== BASE_ELEVATION)) values.$elevation = e;
     pv.elevation = e;
   } // fu/f4-interiors end
-  const omegaNow = inspect ? 0 : Math.abs(omega) + (pv.mode === "tour" ? 30 : 0);
+  const omegaNow = inspect ? 0 : Math.abs(drag?.captured ? drag.speed : omega) + (pv.mode === "tour" ? 30 : 0);
   settle(env.detail, Math.min(1 - smooth(120, 240, omegaNow), restTicks >= 6 ? 1 : GOV_LEVELS[GOV.level].detail), dt, 0.25, calm); // f3-perf: the governor's line level while moving f3-perf end
   // half rate never skips an input's frame: under reduced motion there is one tick per input, so a skipped set()
   // left the airframe (and the GL anchors) on the previous pose; a tool turn sets at once too
-  if (inspect || calm || toolTurn) half = false;
+  if (inspect || calm || toolTurn || directTurn !== null) half = false;
   // fu/perf: a free group's pose ({R, t}) is compared by value: follow() builds a new one every frame, and by identity a
   // settled cutaway re-set, repainted and redrew GL every frame and the page never slept (review r1)
   const samePose = (a, b) => a === b || (Boolean(a) && Boolean(b) && Boolean(a.R) && Boolean(b.R) && a.R.every((x, i) => Math.abs(x - b.R[i]) <= 1e-9) && a.t.every((x, i) => Math.abs(x - b.t[i]) <= 1e-9));
