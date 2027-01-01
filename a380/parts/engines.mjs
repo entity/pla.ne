@@ -742,10 +742,16 @@ void main(){
     return "rgb(" + Math.round(a[0] + (b[0] - a[0]) * t) + "," + Math.round(a[1] + (b[1] - a[1]) * t) + "," + Math.round(a[2] + (b[2] - a[2]) * t) + ")";
   };
   // a lip's projection now (t3Geo's terms): screen origin and axes, view and light against the lip's frame
-  const lipOf = (c, i, K) => {
+  const lipOf = (c, i, K, view, ox, oy) => {
     let run = lipRuns[i];
     if (!run) run = lipRuns[i] = c.scene().runs.find((r) => r.name === "eng." + D.engines[i].id + ".lip") || false;
     if (!run || !run.F) return null;
+    // The inlet can be large enough for fine gradients precisely when the cabin
+    // zoom has pushed it off the canvas. Its projected hull includes both rims.
+    // Allow four device pixels for the edge stroke, antialiasing and size rounding.
+    const box = c.frames()[run.index].box;
+    if ((box[2] - view[2]) * K < -ox - 4 || (box[0] - view[2] - view[0]) * K > ox + 4 ||
+        (box[3] - view[3]) * K < -oy - 4 || (box[1] - view[3] - view[1]) * K > oy + 4) return null;
     const cams = c.cams();
     const cam = run.group >= 0 ? cams[run.group] : cams.world;
     const m = cam.m;
@@ -949,8 +955,10 @@ void main(){
     const view = (typeof A3GL !== "undefined" && A3GL.view) || [960, 680, 0, 0];
     const fit = Math.min(boxW / view[0], boxH / view[1]);
     const K = fit * dpr;
+    const ox = (boxW - view[0] * fit) / 2;
+    const oy = (boxH - view[1] * fit) / 2;
     // the lips big enough to show the kit's sub-band treads (item 17); none at 1x
-    const lips = tones ? D.engines.map((e, i) => lipOf(c, i, K)) : [];
+    const lips = tones ? D.engines.map((e, i) => lipOf(c, i, K, view, ox * dpr, oy * dpr)) : [];
     const anyLip = lips.some(Boolean);
     const fans = share >= 0.002;
     // with WebGL drawing the fans and no lip at Inspect zoom this costs nothing per frame: clear once and return
@@ -974,8 +982,6 @@ void main(){
     const pv = fx.pv;
     const s = fx.state;
     const V = c.cams().world.V;
-    const ox = (boxW - view[0] * fit) / 2;
-    const oy = (boxH - view[1] * fit) / 2;
     const X = (p) => [((p[0] - view[2]) * fit + ox) * dpr, ((p[1] - view[3]) * fit + oy) * dpr];
     // a stroke width in viewBox units, as the SVG fan's were, capped at Inspect zoom (2 CSS px for a 0.6 line)
     const lw = (w) => Math.min(w * K, (w / 0.6) * 1.2 * dpr);
