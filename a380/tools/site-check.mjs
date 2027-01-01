@@ -5,6 +5,7 @@
 //   node a380/tools/site-check.mjs --timing http://127.0.0.1:8741/a380/ [--runs 3] [--profiles desktop,phone,phone-slow]
 //   node a380/tools/site-check.mjs --nojs http://127.0.0.1:8741/a380/ --out a380/tmp/site-work
 //   node a380/tools/site-check.mjs --layout http://127.0.0.1:8741/a380/ [--out a380/tmp/site-work]
+//   node a380/tools/site-check.mjs --interactions http://127.0.0.1:8741/a380/
 //
 // Layout (fu/f4-hosting; the theme switch): the single page in each theme (?theme=dark, ?theme=light) at 320 × 568, 390 × 844 and 844 × 390 (touch, mobile) and 1280 × 800 and
 // 1440 × 900 (mouse): the page, the figure and the switch carry that theme; every site-bar target (the System, Light
@@ -37,7 +38,8 @@ function chromePath() {
 
 async function open() {
   const profile = mkdtempSync(join(tmpdir(), "site-check-"));
-  const chrome = spawn(chromePath(), ["--headless=new", "--no-sandbox", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "--hide-scrollbars", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist", "--use-angle=gl-egl", "about:blank"]);
+  const linux = process.platform === "linux" ? ["--no-sandbox", "--use-angle=gl-egl"] : [];
+  const chrome = spawn(chromePath(), ["--headless=new", ...linux, "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "--disable-background-networking", "--hide-scrollbars", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist", "about:blank"], { windowsHide: true });
   const reap = () => {
     try {
       chrome.kill("SIGKILL");
@@ -56,7 +58,8 @@ async function open() {
       }
     });
   });
-  const target = await (await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, { method: "PUT" })).json();
+  const pages = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+  const target = pages.find((p) => p.type === "page" && p.url === "about:blank") ?? await (await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, { method: "PUT" })).json();
   const socket = new WebSocket(target.webSocketDebuggerUrl);
   let id = 0;
   const pending = new Map();
@@ -79,9 +82,21 @@ async function open() {
       socket.send(JSON.stringify({ id: call, method, params }));
     });
   const evaluate = async (expression) => (await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true })).result?.result?.value;
-  const close = () => {
+  const close = async () => {
+    // Let Chrome release the temporary profile before removing it, especially on Windows.
+    if (chrome.exitCode === null && socket.readyState === WebSocket.OPEN) {
+      await new Promise((done) => {
+        const timer = setTimeout(done, 3000);
+        chrome.once("exit", () => {
+          clearTimeout(timer);
+          done();
+        });
+        send("Browser.close");
+      });
+    }
     socket.close();
     reap();
+    process.off("exit", reap);
     try {
       rmSync(profile, { recursive: true, force: true });
     } catch {}
@@ -135,7 +150,7 @@ async function timing(url, runs, names, jsonOut) {
       }
       if (!T) {
         console.log(`${name} run ${r + 1}: no first light in 180 s · ${b.problems.join(" | ")}`);
-        b.close();
+        await b.close();
         continue;
       }
       T = JSON.parse(T);
@@ -158,7 +173,7 @@ async function timing(url, runs, names, jsonOut) {
       };
       all[name].push(row);
       console.log(`${name} run ${r + 1}: ${row.page} · HTML received ${row.html} ms (${(row.transfer / 1024).toFixed(0)} KB on the wire, ${(row.decoded / 1024).toFixed(0)} KB) · DOMContentLoaded ${row.dcl} · first contentful paint ${row.fcp} · mounted ${row.mount} · first light ${row.light} ms (${row.lightAfterMount} after the mount) · ${row.renderer ?? "no WebGL"}${/SwiftShader/i.test(row.renderer ?? "") ? " (SWIFTSHADER)" : ""}${row.problems.length ? ` · ${row.problems.join(" | ")}` : " · clean"}`);
-      b.close();
+      await b.close();
     }
     const med = (key) => {
       const v = all[name].map((x) => x[key]).filter((x) => x != null).sort((a, b) => a - b);
@@ -222,7 +237,7 @@ async function layout(url, out) {
       const where = `${page} ${name}${touch ? " touch" : ""}`;
       if (!ready) {
         failures.push(`${where}: the figure did not mount in 120 s`);
-        b.close();
+        await b.close();
         continue;
       }
       await new Promise((d) => setTimeout(d, 600));
@@ -248,7 +263,7 @@ async function layout(url, out) {
       if (b.problems.length) bad.push(...b.problems);
       console.log(`${where}: plate ${m.plate.x},${m.plate.y} ${m.plate.w}x${m.plate.h} (bottom ${m.plate.b} of ${height}) · links ${m.links.map((l) => `${l.text}@${l.page.x},${l.page.y} ${l.page.w}x${l.h}${l.inView && l.hit ? "" : " (!)"}`).join(", ")} · no-WebGL note at ${m.nogl.y}..${m.nogl.b} · ${bad.length ? "FAIL: " + bad.join("; ") : "ok"} · ${file}`);
       for (const x of bad) failures.push(`${where}: ${x}`);
-      b.close();
+      await b.close();
     }
 }
 
@@ -268,7 +283,108 @@ async function nojs(url, out) {
     const shot = await b.send("Page.captureScreenshot", { format: "png", captureBeyondViewport: false });
     writeFileSync(join(out, `nojs-${name}.png`), Buffer.from(shot.result.data, "base64"));
     console.log(`nojs ${name}: ${info} · ${b.problems.length ? b.problems.join(" | ") : "clean"} · ${join(out, `nojs-${name}.png`)}`);
-    b.close();
+    await b.close();
+  }
+}
+
+// Runs in the page. Drive the actual controls and follow state changes instead of assuming a frame rate.
+async function checkInteractions() {
+  const assert = (ok, message) => {
+    if (!ok) throw new Error(message);
+  };
+  const until = async (test, message) => {
+    const start = performance.now();
+    while (!test()) {
+      assert(performance.now() - start < 45000, message);
+      await new Promise((done) => setTimeout(done, 40));
+    }
+  };
+  const choose = (value) => document.querySelector('input[name="a3-theme"][value="' + value + '"]').click();
+  const hosts = () => document.querySelectorAll(".a3-theme-host");
+  const showing = (t) => window.__a380Figure?.theme === t && document.body.dataset.theme === t && hosts().length === 1;
+  const checkClip = (host) => {
+    const id = host.querySelector('clipPath[id^="a3-dk-clip"]')?.id;
+    const ref = host.querySelector(".a3-dk-base")?.parentElement.getAttribute("clip-path");
+    assert(id && ref === "url(#" + id + ")" && host.contains(document.getElementById(id)), "deck lost its circular clip");
+  };
+  await until(() => showing("dark"), "early System selection was lost");
+  assert(window.__early && localStorage.getItem("a380-theme") === "system", "early selection was not saved");
+  const old = window.__a380Figure;
+  const host = hosts()[0];
+  const { A3 } = old;
+  if (!A3.pv.paused) A3.actions.pause();
+  const seats = () => A3.inspect.step(1, "upper");
+  seats();
+  seats();
+  assert(old.snapshot().transit?.from === null, "reselecting seats replaced an active zoom");
+  await until(() => A3.pv.zoom === 4, "seats did not settle");
+  seats();
+  assert(!old.snapshot().transit, "reselecting seats restarted the zoom");
+  A3.inspect.leave();
+  await until(() => A3.pv.zoom < 1.05, "Back did not zoom out");
+  seats();
+  assert(old.snapshot().transit?.direct, "already aligned seats did not use the timed zoom");
+  await until(() => A3.pv.zoom === 4, "aligned seats did not settle");
+
+  const checkOld = () => {
+    assert(host === hosts()[0] && !host.querySelector(".iso-figure").inert, "old controls unavailable");
+    assert(window.__a380Figure === old && window.__a380 === A3 && window.__isoTurn?.controller === A3.controller, "old figure lost its hooks");
+    checkClip(host);
+  };
+  choose("light");
+  await until(() => hosts().length === 2, "switch did not start");
+  checkClip(host);
+  choose("system");
+  await until(() => showing("dark"), "switch did not cancel");
+  checkOld();
+
+  // Fail late, after the new painter and its listeners exist. The old figure must survive a retry.
+  let calls = 0;
+  const snapshot = old.snapshot;
+  old.snapshot = () => {
+    if (++calls === 2) throw new Error("site-check simulated handoff failure");
+    return snapshot();
+  };
+  try {
+    choose("light");
+    await until(() => calls === 2 && showing("dark"), "switch did not recover");
+  } finally {
+    old.snapshot = snapshot;
+  }
+  checkOld();
+  assert(localStorage.getItem("a380-theme") === "system" && document.querySelector('input[value="system"]').checked, "preference did not recover");
+  choose("light");
+  await until(() => showing("light"), "retry did not finish");
+  checkClip(hosts()[0]);
+  const { pv, canvas, glInfo } = window.__a380;
+  assert(pv.paused && pv.inspect === "upper" && pv.zoom === 4, "retry lost the paused view");
+  assert(Path2D === window.__nativePath, "a painter changed the global Path2D");
+  assert(!canvas?.glStats?.some((s) => s.unsupported.includes("native Path2D")), "WebGL missed a recorded path");
+  return (canvas?.painter ?? "canvas") + " painter, " + (glInfo?.ok ? "WebGL lights" : "fallback lights");
+}
+
+async function interactions(url) {
+  const b = await open();
+  try {
+    await b.send("Emulation.setDeviceMetricsOverride", { width: 840, height: 800, deviceScaleFactor: 1, mobile: false });
+    await b.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "dark" }, { name: "prefers-reduced-motion", value: "no-preference" }] });
+    await b.send("Page.addScriptToEvaluateOnNewDocument", { source: `
+      window.__nativePath = Path2D;
+      document.addEventListener("readystatechange", () => {
+        if (document.readyState !== "interactive") return;
+        window.__early = !window.__a380Figure;
+        document.querySelector('input[name="a3-theme"][value="system"]').click();
+      });` });
+    const page = new URL(url);
+    page.searchParams.set("theme", "light");
+    await b.send("Page.navigate", { url: page.href });
+    for (let i = 0; i < 300 && !(await b.evaluate("window.__early")); i++) await new Promise((done) => setTimeout(done, 50));
+    const { result } = await b.send("Runtime.evaluate", { expression: `(${checkInteractions})()`, awaitPromise: true, returnByValue: true });
+    if (result?.exceptionDetails || !result?.result?.value) failures.push(result?.exceptionDetails?.exception?.description || "interaction check did not run");
+    else console.log(`Inspect, theme cancellation, recovery and retry passed (${result.result.value})`);
+    failures.push(...b.problems.filter((p) => !p.includes("site-check simulated handoff failure")));
+  } finally {
+    await b.close();
   }
 }
 
@@ -281,12 +397,13 @@ async function main() {
   if (argv.includes("--timing")) await timing(value("--timing"), Number(value("--runs", 3)), value("--profiles", "desktop,phone,phone-slow").split(","), value("--json", null));
   else if (argv.includes("--nojs")) await nojs(value("--nojs"), value("--out", "a380/tmp/site-work"));
   else if (argv.includes("--layout")) await layout(value("--layout"), value("--out", "a380/tmp/site-work"));
-  else console.log("usage: site-check.mjs --timing <url> [--runs 3] [--profiles desktop,phone,phone-slow] [--json file] | --nojs <url> [--out dir] | --layout <url> [--out dir]");
+  else if (argv.includes("--interactions")) await interactions(value("--interactions"));
+  else console.log("usage: site-check.mjs --timing <url> [--runs 3] [--profiles desktop,phone,phone-slow] [--json file] | --nojs <url> [--out dir] | --layout <url> [--out dir] | --interactions <url>");
   if (failures.length) {
     console.log(`site-check: FAILED (${failures.length}):\n  ${failures.join("\n  ")}`);
     process.exit(1);
   }
-  if (argv.includes("--layout") || argv.includes("--nojs")) console.log("site-check: passed");
+  if (argv.includes("--layout") || argv.includes("--nojs") || argv.includes("--interactions")) console.log("site-check: passed");
   process.exit(0);
 }
 

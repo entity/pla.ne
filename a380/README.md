@@ -317,15 +317,19 @@ the switch keeps the build-time themes and splits what differs from what does no
 - **a theme** is a small script, its DATA as a factory over the runtime's names (`assets/a380-dark.<hash>.js`), and a
   JSON payload: the live layers' markup, the turn data and the GL data (`assets/a380-dark.<hash>.json`).
 
-`index.html` picks the theme in `<head>` before first paint (the stored choice, else the system's), preloads that
-theme only, and prefetches the other at idle once the first one's lights are up. A switch, or on System a change of
-the system's scheme while the page is open, takes the figure's state (`A3.snapshot()`: the model and the reader's
-overrides, the phase, a seek, the tour, the pause, the turntable and its inertia, Inspect and a view change in
-flight, the cutaway, the doors, the flaps lever, the lights, an armed action, the idle timer), stops the figure (its
-last frame stays on screen), boots the other theme in a fresh copy of the figure's markup from that state, and then
-removes the old one. `runtime-shell.js` tracks every frame callback, timer, document and media-query listener,
-observer and WebGL context a boot starts, so a stopped figure leaves nothing running. The standalone pages are the same
-runtime and one theme with the payload deflated inside, as before.
+`index.html` reads the saved choice or the system setting before first paint. It preloads that theme and fetches
+the other at idle or when the reader reaches the switch. The controls remember choices made during startup.
+
+The current figure keeps running while the next one warms up. The replacement takes an `A3.snapshot()` before
+warm-up and another just before drawing its first visible frame. This carries over the model, controls, pause,
+tour, turntable, Inspect transition and idle timer. Only then does the page stop and remove the old figure.
+If the requested theme changes again, the next pause in the build cancels the discarded work. If the switch
+fails, the old figure and its controls stay available. `runtime-shell.js` tracks frame callbacks, timers, document
+and media-query listeners, observers and WebGL contexts for each figure so it can release either one independently.
+The standalone pages use the same runtime with one theme and its compressed payload.
+
+With the built site running locally, `node a380/tools/site-check.mjs --interactions http://127.0.0.1:8741/`
+checks Inspect, early theme selection, cancellation, deck clipping and recovery from a failed switch in one headless tab.
 
 ### Measured: the theme switch (2026-10-12, forge, Radeon 8060S through ANGLE GL, headless Chrome)
 
