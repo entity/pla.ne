@@ -2332,7 +2332,8 @@ let lastBearingT = 0;
 let lastFadeKey = ""; // which fade classes hold their parts under half (picking): a change re-picks under the pointer
 let modelChanged = true;
 loopMade = true;
-let warming = typeof A3RT_CARRY !== "undefined" && Boolean(A3RT_CARRY && A3RT_CARRY.take); // a theme switch's figure, built and warmed under the one it replaces: its loop waits
+const carry = typeof A3RT_CARRY !== "undefined" ? A3RT_CARRY : null;
+let warming = Boolean(carry?.snapshot); // the replacement waits while the old figure runs
 function wake() {
   if (!frame && visible && !warming) frame = requestAnimationFrame(tick);
 }
@@ -2826,7 +2827,7 @@ still.addEventListener("change", () => {
 // values and springs (zoom, centre, cutaway, lights), the rewind history, the tour, the pause, a seek, the reader's
 // settings, the turntable and its inertia, Inspect and a view change in flight, an armed action and the idle timer.
 // Not carried: render caches and the quality governor, which start as on a first load. The figure it replaces keeps
-// running while this one mounts, so the state is taken twice: peek() to warm up on, take() (which stops it) to show
+// running while this one mounts. Take one snapshot for warm-up and another to draw the first visible frame.
 const carryLets = () => ({ historyClock, seekRecorded, idleArmed, holdAt, wasSettled, reducedTugHeld, doneSaid, tugSaid, readerCabin, tourCut, engSeq, lever, leverDir, checkT, checkStill, omega, turnTarget, clock, inspectCabin });
 A3.snapshot = () =>
   structuredClone({
@@ -2842,7 +2843,6 @@ A3.snapshot = () =>
     lightState,
     idleLeft: idleArmed && pv.mode === "hold" ? Math.max(0, idleDue - performance.now()) : null,
   });
-const carry = typeof A3RT_CARRY !== "undefined" ? A3RT_CARRY : null;
 const restore = (C) => {
   clearTimeout(idleTimer);
   armed = inspect = transit = null;
@@ -2898,15 +2898,15 @@ const syncAll = () => {
   syncLegend();
   writeReadout();
 };
-if (carry && carry.take) await A3RT_pace();
-if (carry) restore(carry.peek ? carry.peek() : carry);
+if (warming) await A3RT_pace();
+if (carry) restore(warming ? carry.snapshot() : carry);
 syncAll();
 // fu/lights: the first tick in a task of its own (item 34)
 await new Promise((done) => setTimeout(done, 0));
 // fu/lights end
-if (carry && carry.take) {
+if (warming) {
   await warmUp();
-  restore(carry.take());
+  restore(carry.snapshot());
   syncAll();
   warming = false;
 }

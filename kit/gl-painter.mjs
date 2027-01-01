@@ -2305,6 +2305,8 @@ function gpMountWith(stage, controller, options, async) {
   // a mount that fails part-way (a context the probe passed but the real one does not) leaves its canvases out and
   // mounts the canvas painter instead
   const recover = (error) => {
+    // A cancelled mount has no frame to draw. Its owner releases the contexts.
+    if (error?.name === "AbortError") throw error;
     lost = true; // (its own contexts released below must not start the lost-context fallback)
     if (typeof console !== "undefined") console.info(`gl painter: ${error && error.message}; the canvas painter draws the airframe`);
     for (const c of contexts) c.gl.getExtension("WEBGL_lose_context")?.loseContext();
