@@ -315,7 +315,13 @@ the switch keeps the build-time themes and splits what differs from what does no
 - **the runtime** (`runtime-shell.js` around the kit, `model.mjs`, `follow.mjs`, the GL page files and `live.js`) is
   the same byte for byte in both builds (build-site checks it): `assets/a380-runtime.<hash>.js`;
 - **a theme** is a small script, its DATA as a factory over the runtime's names (`assets/a380-dark.<hash>.js`), and a
-  JSON payload: the live layers' markup, the turn data and the GL data (`assets/a380-dark.<hash>.json`).
+  JSON payload with the deck, airframe, turn and GL data (`assets/a380-dark.<hash>.json`).
+
+The site build runs the canvas compiler in headless Chrome once per theme. It records the drawing instructions
+at desktop and phone widths and keeps only the changed parts for the narrow view. Both painters bind their own
+paths and live fades on the page. The controller draws its first pose from the simulation, including a restored
+Inspect view on a theme switch. SVG export reconstructs the airframe on demand. Forced colours and the standalone
+pages use the browser's SVG compiler. Pass `--no-plans` to `build-site.mjs` to compare that path on the site.
 
 `index.html` reads the saved choice or the system setting before first paint. It preloads that theme and fetches
 the other at idle or when the reader reaches the switch. The controls remember choices made during startup.

@@ -99,7 +99,7 @@ let seekRecorded = null; // the state last recorded along a seek
 // ---------------------------------------------------------------------------------------------
 const follow = F.makeFollow(DATA.rules, DATA.groups, TURN);
 let own = true; // the mount's own first render must not overwrite pv.turn
-let mounted = false; // set after the first tick's controller.set: until then onFrame is the mount's own render
+let mounted = false; // set after the first tick's controller.set
 let toolTurn = false; // a tool turned the controller: the next tick must set (never skipped at half rate)
 let toolTickQueued = false;
 let lastSetMs = 0;
@@ -131,6 +131,9 @@ let lastValues = null;
 let airMoved = true;
 const controller = await (TURN.mountAsync ?? TURN.mount)(stage, DATA.turn, { // fu/perf: two tasks (review r1) fu/perf end
   painter: DATA.painter,
+  // The first tick supplies the live pose before the canvas is shown.
+  deferInitial: DATA.painter === "canvas",
+  canvasPlans: DATA.plan ? { airframe: DATA.plan } : null,
   canvasLayers: DATA.painter === "canvas" ? ["airframe"] : undefined,
   onHold: () => {
     hold("tool");
@@ -166,6 +169,7 @@ const controller = await (TURN.mountAsync ?? TURN.mount)(stage, DATA.turn, { // 
 });
 A3.controller = controller;
 own = false;
+/*@airframe-plan@*/
 const glInfo = A3GL.init({ stage, controller, data: DATA.gl, light: LIGHT });
 A3.glInfo = glInfo;
 // a restored WebGL context (gl/harness.js rebuilt its programs): redraw from the current pose

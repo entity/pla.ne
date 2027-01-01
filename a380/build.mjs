@@ -794,7 +794,7 @@ if (PAYLOAD) {
   DATA.gl = "__A3P_GL__";
 }
 const dataSrc = JSON.stringify(DATA)
-  .replace(/^\{/, `{ varyFns: {${varyFns}}, labels: [${labels}], `)
+  .replace(/^\{/, `{ plan: S.plan, varyFns: {${varyFns}}, labels: [${labels}], `)
   .replace('"__A3P_TURN__"', "A3P.turn")
   .replace('"__A3P_GL__"', "A3P.gl");
 const wrapModule = (file, name) => {
@@ -838,7 +838,17 @@ const loader = PAYLOAD
 const install = `await (async () => {
   const p = A3S.A3P;
   if (p.deck === undefined && p.airframe === undefined) return;
+  // Keep the user's own CSS cascade in forced colours. Otherwise the hosted
+  // figure can start straight from the compiled airframe, with an empty SVG
+  // only to mark the layer's place and viewBox.
+  if (p.plan) {
+    const { airframe, plan } = p;
+    const markup = () => airframe.replace(/ d="(\\d+)"/g, (_, i) => ' d="' + plan.shapes[i] + '"');
+    if (matchMedia("(forced-colors: active)").matches) p.airframe = markup();
+    else A3S.plan = { ...plan, markup };
+  }
   for (const name of ["deck", "airframe"]) {
+    if (name === "airframe" && A3S.plan) continue;
     const svg = document.querySelector(\`svg[data-live="\${name}"]\`);
     if (svg && p[name] !== undefined) {
       // under a running figure (a theme switch) the parts go in a few at a time: their first style pass is 50 ms

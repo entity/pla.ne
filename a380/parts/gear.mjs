@@ -1530,8 +1530,9 @@ function finish(ctx) {
   ctx.script(`(() => {
   // fu/perf: on the canvas page the painter turns each hub's <g data-spin> (kit patch 11; PLAN item 44) fu/perf end
   const onCanvas = A3.data.painter === "canvas";
-  const hubs = [...document.querySelectorAll(".a3-hub[data-hub]")].map((el) => {
-    const name = el.getAttribute("data-hub");
+  const marks = A3.data.plan?.hubs.map((name) => ({ name })) ??
+    [...document.querySelectorAll(".a3-hub[data-hub]")].map((el) => ({ el, name: el.getAttribute("data-hub") }));
+  const hubs = marks.map(({ el, name }) => {
     return { el, name, r: name.startsWith("nlg.") ? ${RN} : ${RM}, free: /^blg\\.[lr]\\.tyre\\.3\\./.test(name), phase: 0, w: 0, last: "" };
   });
   if (!hubs.length) return;

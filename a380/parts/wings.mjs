@@ -794,7 +794,7 @@ export function build(ctx) {
   const again = () => {
     const cv = A3.canvas;
     if (!cv || !cv.restyle) return;
-    cv.restyle((name) => name.startsWith("wings.") || name.startsWith("tail."));
+    cv.restyle((name) => name.startsWith("wings.") || name.startsWith("tail."), { media: true });
     cv.paint();
   };
   if (mq.addEventListener) mq.addEventListener("change", again);

@@ -20,6 +20,8 @@ node a380/tools/build-site.mjs --rebuild --url https://example.com/a380/  # rebu
 - The card images (`og-a380-dark` and `og-a380-light`, 1200 × 630, the take-off in each theme) and the PNG icons are
   captured in headless Chrome the first time a pair of pages is built, and kept in `a380/tmp/site-shots/`. Look at them
   before you publish.
+- The build also uses headless Chrome to record each theme's airframe drawing instructions. It caches them in
+  `a380/tmp/site-plans/`. With `--no-plans`, or with cached card images and no Chrome, the page compiles them on load.
 - The build prints every file's raw, gzip and brotli size.
 
 What is in the folder:
@@ -46,8 +48,8 @@ What is in the folder:
 | everything | `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin` | hygiene |
 | text files | `Content-Encoding: br` (or `gzip`) | the pages shrink to about 46% (brotli) or 49% (gzip) |
 
-**Compression matters most.** A first visit loads `index.html`, the runtime and one theme: about 5.4 MB raw, about
-0.72 MB with brotli and 0.98 MB with gzip (the theme's JSON payload is 4.3–4.5 MB raw and 445–475 KB with brotli).
+**Compression matters most.** A first visit loads `index.html`, the runtime and one theme. Together they take
+about 5.3–5.7 MiB raw, 0.72–0.75 MiB with Brotli and 0.95–0.99 MiB with gzip, depending on the theme.
 Every host below compresses HTML, JavaScript and JSON on its own; check that a response for the payload carries
 `content-encoding: br` or `gzip` (`curl -sI -H 'Accept-Encoding: br, gzip' https://example.com/a380/assets/<the dark
 .json>`). Do not minify or re-encode the files: the page carries its own source stamp and the build checks the runtime

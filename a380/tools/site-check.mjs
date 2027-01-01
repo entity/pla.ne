@@ -426,6 +426,19 @@ async function checkInteractions() {
   assert(pv.paused && pv.inspect === "upper" && pv.zoom === 4, "retry lost the paused view");
   assert(Path2D === window.__nativePath, "a painter changed the global Path2D");
   assert(!canvas?.glStats?.some((s) => s.unsupported.includes("native Path2D")), "WebGL missed a recorded path");
+  // The hosted painter can start with no airframe DOM. Export must still
+  // restore the live paths, per-part fades and all the wheel hubs on demand.
+  const plan = window.__a380.data.plan;
+  if (plan) {
+    const controller = window.__a380.controller;
+    const indices = controller.orderIndex("airframe");
+    assert(indices.length === Object.keys(plan.parts).length, "incomplete airframe drawing");
+    const svg = canvas.exportSvg({ gl: false, background: false });
+    const root = controller.node(controller.scene().runs[indices[0]].name).parentElement;
+    assert(root.children.length === indices.length && root.querySelector(".a3-fd"), "incomplete SVG export");
+    assert(root.querySelectorAll("[data-hub]").length === plan.hubs.length, "missing wheel hubs");
+    assert(svg.includes('data-layer="airframe"') && !/ d="\d+"/.test(svg), "unresolved SVG path reference");
+  }
   return (canvas?.painter ?? "canvas") + " painter, " + (glInfo?.ok ? "WebGL lights" : "fallback lights");
 }
 

@@ -12,17 +12,18 @@
 //                by default they are captured with scripts/drive.mjs (headless Chrome, WebGL on the GPU) once per page
 //                build and kept in a380/tmp/site-shots/<page hashes>/; --fresh-shots captures again
 //
-// The pages are copied byte for byte apart from additions in <head> (meta tags, icons, a small stylesheet and an inline
-// script), at the top of <main> (the no-JavaScript and cannot-start notes) and at its end, after the figure (the
-// no-WebGL note and the site bar: theme toggle and credits link). The figure's own markup, data and scripts are not
-// changed, and the card sits where it sits in the shipping page (site-check.mjs --layout checks both). Prints each file's raw, gzip and
-// brotli sizes and writes them to a380/tmp/site-report.json.
+// --no-plans     keep the standalone page's in-browser airframe compiler. By default headless Chrome records the
+//                drawing instructions for both themes and both viewport widths when the site is built.
+//
+// The card sits where it sits in the shipping page (site-check.mjs --layout checks both). Prints each file's raw,
+// gzip and brotli sizes and writes them to a380/tmp/site-report.json.
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { brotliCompressSync, constants, gzipSync, inflateRawSync } from "node:zlib";
+import { airframePlan } from "./airframe-plan.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const A380 = resolve(HERE, "..");
@@ -311,6 +312,39 @@ const SECTION = (text, name, theme) => {
   if (a < 0 || b < a) fail(`the ${theme} page has no ${name} section (built before the theme switch? rebuild it)`);
   return text.slice(a + open.length, b);
 };
+// The standalone page keeps its original SVG compiler. On the site run it
+// here, before hashing the assets, once per theme. A small parent frame lets
+// the same document visit both widths without starting another Chrome.
+async function compileAirframe(theme, text) {
+  const marker = "/*@airframe-plan@*/";
+  if (has("--no-plans") || !text.includes(marker)) return null;
+  const inject = `window.recordAirframe = () => (${airframePlan})(stage.querySelector('svg[data-live="airframe"]'), controller.scene().runs, DATA.varyFns, cpCompilePart, cpScratch()); return;`;
+  const source = text.replace(marker, () => inject);
+  const dir = join(A380, "tmp", "site-plans", hash(source, 16));
+  const output = join(dir, "airframe.json");
+  if (!existsSync(output)) {
+    mkdirSync(dir, { recursive: true });
+    const page = join(dir, "index.html");
+    const steps = join(dir, "drive.json");
+    writeFileSync(join(dir, "figure.html"), source);
+    writeFileSync(page, '<!doctype html><iframe width="1440" height="900" src="figure.html"></iframe>');
+    writeFileSync(steps, JSON.stringify([
+      ["until", "frames[0].recordAirframe"],
+      ["save", output, "frames[0].recordAirframe()"],
+    ]));
+    try {
+      await run([join(ROOT, "scripts", "drive.mjs"), page, "--actions", steps, "--no-webgl"], join(dir, "drive.txt"));
+    } catch (error) {
+      // A build with previously captured images can run on a host without Chrome.
+      if (!String(error).includes("No Chrome found")) throw error;
+      log("no Chrome available, keeping the in-page SVG compiler");
+      return null;
+    }
+  }
+  const plan = JSON.parse(readFileSync(output, "utf8"));
+  log(`${theme}: compiled ${Object.keys(plan.parts).length} airframe parts (${Object.keys(plan.small).length} narrow variants)`);
+  return plan;
+}
 const split = {};
 for (const theme of ["dark", "light"]) {
   const text = html[theme];
@@ -320,9 +354,14 @@ for (const theme of ["dark", "light"]) {
   const boot = SECTION(text, "boot", theme);
   const b64 = /atob\("([A-Za-z0-9+/=]+)"\)/.exec(boot)?.[1];
   if (!b64) fail(`the ${theme} page carries no payload (a verify or svg-painter build?)`);
-  const payload = inflateRawSync(Buffer.from(b64, "base64"));
+  let payload = inflateRawSync(Buffer.from(b64, "base64"));
   const p = JSON.parse(payload.toString("utf8"));
   for (const key of ["deck", "airframe", "turn", "gl"]) if (p[key] === undefined) fail(`the ${theme} payload has no ${key}`);
+  const plan = await compileAirframe(theme, text);
+  if (plan) {
+    const { markup, ...drawing } = plan;
+    payload = Buffer.from(JSON.stringify({ ...p, airframe: markup, plan: drawing }));
+  }
   split[theme] = { before: text.slice(0, open), after: text.slice(close + "</script>".length), runtime: SECTION(text, "runtime", theme), theme: SECTION(text, "theme", theme), payload, stamp: /window\.__a380Source = \{[^;\n]*\};/.exec(text)?.[0] ?? "" };
 }
 if (split.dark.runtime !== split.light.runtime) fail("the two pages' runtimes differ: build both from the same tree (--rebuild)");

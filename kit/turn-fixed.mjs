@@ -4432,7 +4432,7 @@ function t3UnitOf(stage, painter) {
   return Math.round(Math.pow(2, Math.round(Math.log2(s) * 4) / 4) * 100) / 100;
 }
 
-function t3Mount(stage, data, { onHold = null, onFrame = null, follow = null, painter = "svg", numeric = painter === "canvas", canvasLayers = null, shift = false, prepared = null } = {}) {
+function t3Mount(stage, data, { onHold = null, onFrame = null, follow = null, painter = "svg", numeric = painter === "canvas", canvasLayers = null, canvasPlans = null, shift = false, prepared = null, deferInitial = false } = {}) {
   const canvasSet = painter === "canvas" ? new Set(canvasLayers ?? data.layers.map((layer) => layer.name)) : new Set();
   const dom = canvasSet.size < data.layers.length;
   const domLayer = data.layers.map((layer) => !canvasSet.has(layer.name));
@@ -4454,25 +4454,34 @@ function t3Mount(stage, data, { onHold = null, onFrame = null, follow = null, pa
   for (const [name, svg] of layerEls) containers.set(name, svg.querySelector(".iso-parts") ?? svg);
   // r2-perf (kit-patches.md 38): each container's [data-p] nodes found in one pass (the first in document order for each
   // index, as querySelector finds it), not one querySelector over the layer per run (115 ms of the phone's mount task)
-  const partNodes = new Map();
-  for (const [name, container] of containers) {
+  const bindLayer = (name, container) => {
     const byIndex = new Map();
     for (const el of container.querySelectorAll("[data-p]")) if (!byIndex.has(el.dataset.p)) byIndex.set(el.dataset.p, el);
-    partNodes.set(name, byIndex);
-  }
-  for (const run of scene.runs) {
-    const layer = data.layers[run.layer];
-    const container = containers.get(layer.name);
-    const node = container ? partNodes.get(layer.name).get(String(run.index)) ?? null : null;
-    nodes[run.index] = node;
-    const map = {};
-    if (node) {
-      map.move = node;
-      node.querySelectorAll("[data-r]").forEach((el) => (map[el.getAttribute("data-r")] = el));
+    for (const run of scene.runs) {
+      if (data.layers[run.layer].name !== name) continue;
+      const node = byIndex.get(String(run.index)) ?? null;
+      nodes[run.index] = node;
+      const map = { move: node };
+      node?.querySelectorAll("[data-r]").forEach((el) => (map[el.getAttribute("data-r")] = el));
+      bound[run.index] = run.roles.map((role) => map[role.name] ?? null);
+      cache[run.index] = run.roles.map(() => ({ d: null, q: null, b: null, f: null, w: null, t: null, o: null, cx: null, cy: null }));
     }
-    bound[run.index] = run.roles.map((role) => map[role.name] ?? null);
-    cache[run.index] = run.roles.map(() => ({ d: null, q: null, b: null, f: null, w: null, t: null, o: null, cx: null, cy: null }));
+  };
+  // A compiled canvas layer only needs its SVG nodes for export or an
+  // explicit node lookup. A snapshot can still bind them synchronously.
+  const pending = new Set();
+  for (const [name, container] of containers) {
+    if (canvasSet.has(name) && canvasPlans?.[name]) pending.add(name);
+    else bindLayer(name, container);
   }
+  const bindPending = (name) => {
+    if (!pending.delete(name)) return;
+    const svg = layerEls.get(name);
+    svg.innerHTML = canvasPlans[name].markup();
+    const container = svg.querySelector(".iso-parts") ?? svg;
+    containers.set(name, container);
+    bindLayer(name, container);
+  };
   const frames = scene.runs.map((run) => t3Frame(run));
   const values = Object.fromEntries(data.groups.map((g) => [g.name, data.values ? data.values[g.name] ?? 0 : 0]));
   let lastPoses = null;
@@ -4485,6 +4494,7 @@ function t3Mount(stage, data, { onHold = null, onFrame = null, follow = null, pa
     const run = scene.runs[index];
     const f = frames[index];
     const els = bound[index];
+    if (!els) return;
     const memo = cache[index];
     for (let r = 0; r < run.roles.length; r++) {
       const el = els[r];
@@ -4629,7 +4639,9 @@ function t3Mount(stage, data, { onHold = null, onFrame = null, follow = null, pa
     node.__shift = text;
     writes++;
   };
-  let atRest = !follow && Boolean(data.values);
+  // A caller supplying the first pose before painting can skip the mount's rest
+  // frame. Its first set() must still solve the order, even with baked values.
+  let atRest = !deferInitial && !follow && Boolean(data.values);
   const render = () => {
     const t0 = performance.now();
     writes = 0;
@@ -4838,6 +4850,7 @@ function t3Mount(stage, data, { onHold = null, onFrame = null, follow = null, pa
     painter,
     emitted: () => emittedList,
     snapshot: () => {
+      for (const name of pending) bindPending(name);
       snapshotNext = true;
       lastPoses = null;
       render();
@@ -4847,6 +4860,8 @@ function t3Mount(stage, data, { onHold = null, onFrame = null, follow = null, pa
     },
     numeric: Boolean(numeric) && canvasSet.size > 0,
     canvasLayers: [...canvasSet],
+    canvasPlans,
+    ensureSvg: bindPending,
     // r2-perf (kit-patches.md 36): `cull(rect)` (the painter's canvas in kit units with a margin, or null): canvas runs
     // wholly outside it are emitted in part (box and hull) until `complete(index)` (the painter, before it draws one)
     cull: (rect) => {
@@ -4869,7 +4884,7 @@ function t3Mount(stage, data, { onHold = null, onFrame = null, follow = null, pa
     hide: (mask) => {
       hidden = numeric ? mask : null;
     },
-    setUnit: (next) => rescale(next) ? render() : null,
+    setUnit: (next) => rescale(next) && (!deferInitial || lastPoses) ? render() : null,
     angleAt,
     get values() {
       return { ...values };
@@ -4909,10 +4924,12 @@ function t3Mount(stage, data, { onHold = null, onFrame = null, follow = null, pa
       run.centroid = [0, 0, 0];
       for (let i = 0; i < n; i++) for (let c = 0; c < 3; c++) run.centroid[c] += run.cloud[3 * i + c] / Math.max(1, n);
       t3Emit(run, null, frames[run.index]);
+      bindPending(data.layers[run.layer].name);
       return nodes[run.index];
     },
     node: (name) => {
       const run = scene.runs.find((r) => r.name === name);
+      if (run) bindPending(data.layers[run.layer].name);
       return run ? nodes[run.index] : null;
     },
     destroy: () => {
@@ -4952,7 +4969,8 @@ function t3Mount(stage, data, { onHold = null, onFrame = null, follow = null, pa
       },
     };
   }
-  render();
+  if (deferInitial) cams = t3Cams(scene, values);
+  else render();
   return controller;
 }
 

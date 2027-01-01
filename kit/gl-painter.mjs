@@ -2290,7 +2290,7 @@ function gpMountWith(stage, controller, options, async) {
   });
   const contexts = [];
   // the hub keys (<g data-spin>) the parts carry, for the tools
-  const spinKeys = [...new Set(svgs.flatMap((svg) => [...svg.querySelectorAll("[data-spin]")].map((el) => el.getAttribute("data-spin"))))];
+  const spinKeys = [...new Set(svgs.flatMap((svg) => controller.canvasPlans?.[svg.dataset.live]?.spins ?? [...svg.querySelectorAll("[data-spin]")].map((el) => el.getAttribute("data-spin"))))];
   let failed = false;
   let lost = false;
   let current = null;

@@ -631,6 +631,46 @@ function cpTraceLeft(ctx, d, arena, left, nLeft) {
 
 const cpScratchMatrix = typeof DOMMatrix === "function" ? new DOMMatrix() : null;
 
+// The site can run cpCompilePart at build time. Resolve just the values that
+// belong to this mount: the fade callbacks, the media query and the painter's
+// own Path class. Do not share a recorded WebGL path with a Canvas fallback.
+function cpPlannedParts(plan, vary, Path) {
+  const paths = [];
+  const templates = [];
+  const narrow = matchMedia(plan.media);
+  const shapeOf = (id) => {
+    const spec = plan.shapes[id];
+    if (typeof spec === "string") return { path: new Path(spec), d: spec, prog: undefined };
+    const path = new Path();
+    const [method, args] = spec;
+    if (method === "arc") path.arc(...args);
+    else if (method === "ellipse") path.ellipse(...args);
+    else if (method === "roundRect" && path.roundRect) path.roundRect(...args);
+    else path.rect(...args);
+    return { path, d: null, prog: undefined };
+  };
+  const templateOf = (id) => {
+    const op = plan.templates[id];
+    const style = plan.styles[op.style];
+    const varies = op.varies.map((key) => vary[key]);
+    const rampKey = op.ramp?.map((c) => c.join(",")).join("|");
+    return { ...op, style, varies, rampKey };
+  };
+  return (index) => {
+    const row = (narrow.matches ? plan.small[index] : null) ?? plan.parts[index];
+    const ops = [];
+    for (let i = 0; i < row.length; i += 3) {
+      const id = row[i];
+      const t = templates[id] ??= templateOf(id);
+      const shape = row[i + 2];
+      const s = shape < 0 ? null : (paths[shape] ??= shapeOf(shape));
+      if (s?.d && t.style.nonScaling && t.style.stroke && s.prog === undefined) s.prog = cpProgram(cpPathCommands(s.d));
+      ops.push({ ...t, r: row[i + 1], path: s?.path, prog: s?.prog });
+    }
+    return ops;
+  };
+}
+
 function cpMount(stage, controller, options = {}) {
   return cpMountWith(stage, controller, options, null);
 }
@@ -638,7 +678,9 @@ function cpMount(stage, controller, options = {}) {
 // a380 follow-up r1 (kit-patches.md 31): the same mount with the part compile cut into tasks of about `chunk` parts (on
 // a phone at 4x CPU the one-task compile was 1.1 s); resolves to the painter. Nothing is drawn until it resolves
 async function cpMountAsync(stage, controller, options = {}) {
-  const chunk = options.chunk ?? 40;
+  // Resolving precompiled parts is much cheaper than reading computed style.
+  // Keep yielding, but avoid a chain of 20 timers on browsers without scheduler.
+  const chunk = options.chunk ?? (controller.canvasPlans ? 120 : 40);
   // Keep the input and paint opportunities between chunks without chaining dozens of
   // nested timers on browsers that support scheduler.yield().
   const yieldTask = () => globalThis.scheduler?.yield?.() ?? new Promise((done) => setTimeout(done, 0));
@@ -688,21 +730,27 @@ function cpMountWith(stage, controller, { keepSvg = false, vary = null, only = n
     svg.before(canvas);
     // f3-painter: `context` (canvas → a 2D context or a look-alike: kit/gl-painter.mjs) draws the layer elsewhere
     const ctx = context ? context(canvas) : canvas.getContext("2d", { alpha: true, desynchronized: false });
-    const container = svg.querySelector(".iso-parts") ?? svg;
-    for (const node of container.querySelectorAll(":scope > [data-p]")) {
-      const index = Number(node.dataset.p);
+    const plan = controller.canvasPlans?.[name];
+    const planned = plan ? cpPlannedParts(plan, vary, Path) : null;
+    const queue = (index, node) => {
       const effect = effects && effects[runs[index].name];
       // kit patch 11: an effect function keeps the part's compiled drawing as its base, drawn by the drawBase() it receives
       const job = () => {
-        const base = effect === false ? [] : cpCompilePart(node, runs[index], probe, unsupported, vary, Path);
+        const base = effect === false ? [] : planned ? planned(index) : cpCompilePart(node, runs[index], probe, unsupported, vary, Path);
         const ops = effect ? [{ effect, base }] : base;
         programs[index] = flatten ? ops.map(flatten) : ops;
         if (spinOf) spinOf(index);
       };
       if (deferred) deferred.push(job);
       else job();
+    };
+    if (plan) {
+      for (const key in plan.parts) queue(Number(key), null);
+    } else {
+      const container = svg.querySelector(".iso-parts") ?? svg;
+      for (const node of container.querySelectorAll(":scope > [data-p]")) queue(Number(node.dataset.p), node);
     }
-    layers.push({ name, canvas, ctx, svg });
+    layers.push({ name, canvas, ctx, svg, planned });
   }
   let compileMs = performance.now() - t0;
   let effectRuns = [];
@@ -1509,9 +1557,20 @@ function cpMountWith(stage, controller, { keepSvg = false, vary = null, only = n
     },
     // kit patch 18 (a380 review round 3): recompile the parts whose run name passes `test` from their live computed
     // styles (a page that moves a CSS variable those parts read, such as a cabin dimmer, re-bakes only them)
-    restyle(test) {
+    restyle(test, { media = false } = {}) {
       let n = 0;
       for (const layer of layers) {
+        if (layer.planned && media) {
+          for (const key in controller.canvasPlans[layer.name].small) {
+            const run = runs[key];
+            if (!test(run.name) || effects?.[run.name]) continue;
+            programs[key] = layer.planned(key).map(flat);
+            n++;
+          }
+          continue;
+        }
+        // Arbitrary CSS edits still read the live cascade.
+        if (layer.planned) controller.ensureSvg(layer.name);
         // the mount removed the SVG (keepSvg off): computed styles need it in the document while it compiles, unseen
         // (opacity 0 on the root, which the compile does not read: visibility:hidden would hide every element from it)
         const attach = !layer.svg.isConnected;
