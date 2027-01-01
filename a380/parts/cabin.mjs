@@ -1712,7 +1712,9 @@ export function build(ctx) {
     // follow-up item 2: bins along every cut wall top, the bay-end fronts (cabin-furniture.mjs)
     REC.furniture = furnish(api, spans);
     ctx.inspect({ id: "first", label: "First", centre: [(W.CUT.F.x[0] + W.CUT.F.x[1]) / 2, 0, 5.8], kit: K([(W.CUT.F.x[0] + W.CUT.F.x[1]) / 2, 0, 5.8]), group: "cabin", bearing: 60, zoom: 5, cutaway: 1 });
-    ctx.inspect({ id: "upper", label: "Upper deck", centre: [(W.CUT.U.x[0] + W.CUT.U.x[1]) / 2, 0, 8.5], kit: K([(W.CUT.U.x[0] + W.CUT.U.x[1]) / 2, 0, 8.5]), group: "cabin", bearing: 55, zoom: 4, cutaway: 1 });
+    // Both upper bays open this view. Centre their full span so the aft economy seats stay in frame at 4×.
+    const upper = [(W.CUT.U.x[0] + W.CUT.UY.x[1]) / 2, 0, 8.5];
+    ctx.inspect({ id: "upper", label: "Upper deck", centre: upper, kit: K(upper), group: "cabin", bearing: 55, zoom: 4, cutaway: 1 });
     ctx.inspect({ id: "main", label: "Main deck", centre: [(W.CUT.M.x[0] + W.CUT.M.x[1]) / 2, 0, 5.8], kit: K([(W.CUT.M.x[0] + W.CUT.M.x[1]) / 2, 0, 5.8]), group: "cabin", bearing: -55, zoom: 4, cutaway: 1 });
   }
 

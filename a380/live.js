@@ -965,6 +965,7 @@ const CABIN_RUN = (name) => name.startsWith("cabin."); // fu/perf: the tinted ru
 let readerCabin = 0; // the reader's own cutaway
 let tourCut = false; // the cutaway shown now was opened by the tour
 A3.actions.cutaway = () => {
+  if (transit) transit.cabinFrom = undefined; // a manual toggle takes over the roof, even mid-zoom
   pv.cabinTarget = pv.cabinTarget > 0.5 ? 0 : 1;
   tourCut = false;
   if (!inspect) readerCabin = pv.cabinTarget;
@@ -1976,7 +1977,8 @@ const VIEW_ORDER = ["cockpit", "first", "upper", "main", "engine2", "wing-gear",
 const VIEWS = (DATA.inspect ?? []).slice().sort((a, b) => (VIEW_ORDER.indexOf(a.id) + 99) % 99 - ((VIEW_ORDER.indexOf(b.id) + 99) % 99));
 let inspect = null;
 let inspectCabin = 0;
-let transit = null; // a view change in progress: { from, to, t, turn0, turn1, zFrom, zMid, dOut, dTurn, dIn, c0 }
+// After the zoom-out, dTurn is the wait before zooming in and dAim is the full time to turn and centre the view.
+let transit = null;
 const smootherStep = (x) => {
   const t = clamp(x, 0, 1);
   return t * t * t * (t * (6 * t - 15) + 10);
@@ -2009,10 +2011,10 @@ function transitTurn(dt) {
     T.named = true;
     nameView(T.to);
   }
-  // When nearly aligned the last few degrees turn during the zoom.
-  const u = clamp((T.t - T.dOut) / Math.max(1e-6, T.direct ? T.dIn : T.dTurn), 0, 1);
-  pv.turn = T.turn0 + (T.turn1 - T.turn0) * smootherStep(u);
-  if (T.t >= T.dOut + T.dTurn + T.dIn) {
+  // The camera centres its anchor and turns together, even when the zoom starts during the turn.
+  T.aim = smootherStep((T.t - T.dOut) / Math.max(1e-6, T.dAim));
+  pv.turn = T.turn0 + (T.turn1 - T.turn0) * T.aim;
+  if (T.t >= T.duration) {
     pv.turn = T.turn1;
     if (inspect) T.done = true; // applyView lands on the view, then drops the transit
     else transit = null;
@@ -2028,16 +2030,12 @@ function transitView(T) {
     const x = smootherStep(T.t / T.dOut);
     return [Math.exp(lerp(Math.log(T.zFrom), Math.log(T.zMid), x)), lerp(T.c0[0], from[0], x), lerp(T.c0[1], from[1], x)];
   }
-  if (T.t < T.dOut + T.dTurn) {
-    const x = smootherStep((T.t - T.dOut) / T.dTurn);
-    return [T.zMid, lerp(from[0], to[0], x), lerp(from[1], to[1], x)];
-  }
-  const x = T.dIn > 0 ? smootherStep((T.t - T.dOut - T.dTurn) / T.dIn) : 1;
-  const z = Math.exp(lerp(Math.log(T.zMid), Math.log(T.to.zoom), x));
-  if (T.direct) {
-    // No preceding turn to centre the anchor. Ease its remaining offset in screen pixels, so a large zoom
-    // keeps the part in view all the way in.
-    const left = (1 - x) * Math.min(1, T.zFrom / z);
+  const elapsed = T.t - T.dOut - T.dTurn;
+  const x = T.dIn > 0 ? smootherStep(elapsed / T.dIn) : 1;
+  const z = elapsed < 0 ? T.zMid : Math.exp(lerp(Math.log(T.zMid), Math.log(T.to.zoom), x));
+  if (T.aim < 1) {
+    // Ease the remaining offset in screen pixels so zooming never pushes the anchor away.
+    const left = (1 - T.aim) * Math.min(1, T.zMid / z);
     return [z, lerp(to[0], from[0], left), lerp(to[1], from[1], left)];
   }
   return [z, to[0], to[1]];
@@ -2088,17 +2086,23 @@ function inspectStep(dir, id) {
   if (!still.matches && (turnBy > 3 || from !== v)) {
     turnTarget = null;
     const zFrom = Math.max(1, env.zoom.x);
-    // Back leaves the turntable aligned. Use the same timed zoom on re-entry, without a detour through 2×
-    // or the much longer tail of the spring that follows a manually turned view.
-    const direct = !from && turnBy <= 3;
+    // The tour holds at 45°, only 10° from Upper deck. Zoom while turning from there, easing back to a
+    // separate turn at the initial gate angle (45° away). Keep the midpoint when changing close-ups.
+    const upper = v.id === "upper";
+    let overlap = !from && turnBy <= 3 ? 1 : 0;
+    if (!from && upper && zFrom <= 2) overlap = 1 - smooth(10, 45, turnBy);
+    const direct = overlap === 1;
     // a view that fades parts (by zoom, build.mjs INSPECT_FADE; the Deck plan's ghost) hands over at 1× so nothing
     // pops; the others at 2×. The old view stays named (its fades held) until the zoom-out ends
     const fades = (x) => x && FADING_VIEWS.has(x.id);
     const zMid = direct ? zFrom : fades(from) || fades(v) ? 1 : Math.min(zFrom, v.zoom, 2);
     transit = { from, to: v, direct, t: 0, turn0: pv.turn, turn1: toTurn, zFrom, zMid, c0: [env.cx.x, env.cy.x], named: false };
     transit.dOut = transit.zFrom > transit.zMid * 1.01 ? 0.25 + 0.22 * Math.log(transit.zFrom / transit.zMid) : 0;
-    transit.dTurn = !direct && turnBy > 0.5 ? 0.3 + 0.0045 * turnBy : 0;
+    transit.dTurn = turnBy > 0.5 ? (0.3 + 0.0045 * turnBy) * (1 - overlap) : 0;
     transit.dIn = direct || v.zoom > zMid * 1.01 ? 0.25 + 0.22 * Math.abs(Math.log(v.zoom / zMid)) : 0;
+    transit.dAim = transit.dTurn + overlap * transit.dIn;
+    transit.duration = transit.dOut + transit.dTurn + transit.dIn;
+    if (upper && pv.cabin < 1) transit.cabinFrom = pv.cabin;
   } else {
     transit = null;
     turnTarget = toTurn;
@@ -2540,7 +2544,13 @@ function tick(now) {
     syncLegend();
   }
   // page values eased
-  settle(env.cabin, pv.cabinTarget, dt, 2.5, calm);
+  if (transit?.cabinFrom !== undefined && !calm) {
+    // The roof tables already ease each lift. Run their shared channel with the camera from its current
+    // position. The ordinary spring still leaves the upper crown shut long after the camera arrives.
+    const progress = transit.done ? 1 : transit.t / transit.duration;
+    env.cabin.x = transit.cabinFrom + (1 - transit.cabinFrom) * progress;
+    env.cabin.v = 0;
+  } else settle(env.cabin, pv.cabinTarget, dt, 2.5, calm);
   // fu/perf: the cutaway snaps home with under 0.004 of its travel left: the crowns' remaining travel is 500·d² kit units
   // (both ends ease), under 0.01 units, a tenth of a device pixel at 6x zoom; the 1e-4 snap kept the page at 30 fps for
   // 15 s after the cut looked still (review r1)

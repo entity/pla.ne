@@ -1073,7 +1073,7 @@ A view is `{ id, label, centre (model point on a group), bearing b, zoom, cutawa
 |---|---|---|---|---|---|
 | Cockpit | M7 | the main panel | 180 (looking forward and down into the panel) | 10× | canopy up |
 | First | M7 | the F bay centre | +60 | 5× | open |
-| Upper deck | M7 | the U bay centre | +55 | 4× | open |
+| Upper deck | M7 | midpoint from the front of U to the rear of UY | +55 | 4× | open |
 | Main deck | M7 | the M bay centre | −55 | 4× | open |
 | Engine 2 | M4 | the inlet | −20 | 6× | – |
 | Wing gear | M5 | the WLG bogie | +120 | 6× | – |
@@ -1090,6 +1090,10 @@ Applying a view to every layer in one place:
 - `canvas.zoom(z, cx, cy)` for the airframe;
 - the `viewBox` of the back and deck SVGs;
 - `uView` scale and offset for the three GL canvases (kit patch 10), which also covers the ID mask.
+
+Upper deck frames both business and economy seats. From the full view, turns of up to 10° run during the zoom.
+Larger turns start progressively earlier, with a separate turn at 45° and beyond. The cutaway opens with the
+camera so the roof clears the seats before arrival. A manual cutaway toggle takes over immediately.
 
 Drag still turns about the turntable axis, with the centre re-anchored each frame from the group pose. The model
 keeps running.

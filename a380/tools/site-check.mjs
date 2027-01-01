@@ -314,10 +314,34 @@ async function checkInteractions() {
   const { A3 } = old;
   if (!A3.pv.paused) A3.actions.pause();
   const seats = () => A3.inspect.step(1, "upper");
+  const checkUpper = () => {
+    const { controller } = A3;
+    assert(A3.pv.cabin === 1 && controller.values["cut.up"] > 0, "zoom arrived before the upper roof opened");
+    // The business and economy seat blocks share a destination. Check their actual projected bounds.
+    const map = host.querySelector('svg[data-live="deck"] .a3-zoom').getScreenCTM();
+    const stage = host.querySelector(".a3-stage").getBoundingClientRect();
+    const plate = host.querySelector(".iso-plate").getBoundingClientRect();
+    const bays = new Set();
+    for (const run of controller.scene().runs) {
+      const match = /^cabin\.(u|uy)\..*\.(seat|pan)$/.exec(run.name);
+      if (!match) continue;
+      bays.add(match[1]);
+      const [x0, y0, x1, y1] = controller.frames()[run.index].box;
+      const a = new DOMPoint(x0, y0).matrixTransform(map);
+      const b = new DOMPoint(x1, y1).matrixTransform(map);
+      for (const clip of [stage, plate]) assert(a.x >= clip.left && b.x <= clip.right && a.y >= clip.top && b.y <= clip.bottom, `${run.name} outside Upper deck`);
+    }
+    assert(bays.size === 2, "missing an upper-deck seating area");
+  };
+  const upper = A3.inspect.views.find((v) => v.id === "upper");
+  A3.tick(A3.controller.scene().P.azimuth - upper.bearing + 4);
   seats();
   seats();
-  assert(old.snapshot().transit?.from === null, "reselecting seats replaced an active zoom");
+  const opening = old.snapshot().transit;
+  assert(opening?.from === null, "reselecting seats replaced an active zoom");
+  assert(opening.dTurn === 0, "a four-degree turn delayed the start of the zoom");
   await until(() => A3.pv.zoom === 4, "seats did not settle");
+  checkUpper();
   seats();
   assert(!old.snapshot().transit, "reselecting seats restarted the zoom");
   A3.inspect.leave();
@@ -325,6 +349,7 @@ async function checkInteractions() {
   seats();
   assert(old.snapshot().transit?.direct, "already aligned seats did not use the timed zoom");
   await until(() => A3.pv.zoom === 4, "aligned seats did not settle");
+  checkUpper();
 
   const checkOld = () => {
     assert(host === hosts()[0] && !host.querySelector(".iso-figure").inert, "old controls unavailable");
@@ -357,6 +382,7 @@ async function checkInteractions() {
   await until(() => showing("light"), "retry did not finish");
   checkClip(hosts()[0]);
   const { pv, canvas, glInfo } = window.__a380;
+  await until(() => !glInfo?.pending, "lighting programs did not finish compiling after retry");
   assert(pv.paused && pv.inspect === "upper" && pv.zoom === 4, "retry lost the paused view");
   assert(Path2D === window.__nativePath, "a painter changed the global Path2D");
   assert(!canvas?.glStats?.some((s) => s.unsupported.includes("native Path2D")), "WebGL missed a recorded path");
