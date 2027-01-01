@@ -454,11 +454,13 @@ async function checkDrag(b) {
     stage.addEventListener("pointerdown", e => {
       const start = pv.turn;
       const from = angle(e);
-      stage.addEventListener("pointermove", move => {
+      const follow = move => {
         const target = start + angle(move) - from;
         window.__dragFrame = new Promise(done => requestAnimationFrame(() =>
           done(Math.abs(target - start) > 1.5 && Math.abs(controller.values.air - target) < 1e-6)));
-      }, { once: true });
+      };
+      stage.addEventListener("pointermove", follow);
+      stage.addEventListener("pointerup", () => stage.removeEventListener("pointermove", follow), { once: true });
     }, { once: true });
     return [r.left + r.width * 0.3, r.left + r.width * 0.65, r.top + r.height * 0.7];
   })()`);
@@ -466,8 +468,23 @@ async function checkDrag(b) {
   await mouse("mousePressed", x, 1);
   await mouse("mouseMoved", to, 1);
   const followed = await b.evaluate("window.__dragFrame");
-  await mouse("mouseReleased", to, 0);
   if (!followed) throw new Error("aircraft did not follow the pointer on the next frame");
+  // Settle the camera immediately, keeping capture throughout. An idle
+  // pointer should allow the full-resolution frame, then wake on the next move.
+  await b.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+  const rested = await b.evaluate(`(async () => {
+    const { quality } = window.__a380;
+    const until = performance.now() + 2000;
+    while (quality.rest < 7 && performance.now() < until) await new Promise(requestAnimationFrame);
+    window.__dragFrame = null;
+    return quality.rest >= 7;
+  })()`);
+  if (!rested) throw new Error("stationary pointer kept the aircraft in motion");
+  const next = x + 0.75 * (to - x);
+  await mouse("mouseMoved", next, 1);
+  const resumed = await b.evaluate("window.__dragFrame");
+  await mouse("mouseReleased", next, 0);
+  if (!resumed) throw new Error("aircraft did not wake on the first move after a hold");
 }
 
 async function interactions(url) {
