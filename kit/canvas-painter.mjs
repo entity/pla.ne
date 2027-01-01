@@ -4,14 +4,24 @@ const CP_SVG = "http://www.w3.org/2000/svg";
 function cpScratch() {
   const c = document.createElement("canvas");
   c.width = c.height = 1;
-  return c.getContext("2d");
+  return { ctx: c.getContext("2d"), colours: new Map(), paths: new Map() };
 }
 
 function cpRgba(css, probe) {
   if (!css || css === "none" || css.startsWith("url(")) return null;
-  probe.fillStyle = "#000";
-  probe.fillStyle = css;
-  const out = probe.fillStyle;
+  // Many thousands of faces share a few computed colours. Let the browser resolve
+  // each distinct spelling once per painter, including colour-mix and wide-gamut CSS.
+  const cached = probe.colours.get(css);
+  if (cached) return cached;
+  const rgba = cpReadColour(css, probe.ctx);
+  probe.colours.set(css, rgba);
+  return rgba;
+}
+
+function cpReadColour(css, ctx) {
+  ctx.fillStyle = "#000";
+  ctx.fillStyle = css;
+  const out = ctx.fillStyle;
   if (out[0] === "#") return [parseInt(out.slice(1, 3), 16), parseInt(out.slice(3, 5), 16), parseInt(out.slice(5, 7), 16), 1];
   const nums = out.match(/-?[\d.]+(e-?\d+)?/g);
   if (!nums) return null;
@@ -54,15 +64,17 @@ function cpMul(A, B) {
 function cpStaticMatrix(el) {
   const list = el.transform && el.transform.baseVal;
   if (!list || !list.numberOfItems) return null;
-  const m = list.consolidate().matrix;
+  // consolidate() writes back to the live SVG, invalidating style for the next read.
+  let m = list.getItem(0).matrix;
+  for (let i = 1; i < list.numberOfItems; i++) m = m.multiply(list.getItem(i).matrix);
   return [m.a, m.b, m.c, m.d, m.e, m.f];
 }
 
-function cpGeometry(el) {
+function cpGeometry(el, Path) {
   const tag = el.localName;
   const num = (name) => parseFloat(el.getAttribute(name) ?? "0") || 0;
-  if (tag === "path") return el.getAttribute("d") ? new Path2D(el.getAttribute("d")) : null;
-  const p = new Path2D();
+  if (tag === "path") return el.getAttribute("d") ? new Path(el.getAttribute("d")) : null;
+  const p = new Path();
   if (tag === "circle") p.arc(num("cx"), num("cy"), num("r"), 0, Math.PI * 2);
   else if (tag === "ellipse") p.ellipse(num("cx"), num("cy"), num("rx"), num("ry"), 0, 0, Math.PI * 2);
   else if (tag === "rect") {
@@ -306,18 +318,19 @@ function cpReplayProgram(ctx, prog) {
   }
 }
 
-function cpStyle(el, probe) {
+function cpStyle(el, probe, type) {
   const cs = getComputedStyle(el);
   if (cs.display === "none" || cs.visibility === "hidden") return null;
-  const fill = cpRgba(cs.fill, probe);
-  const stroke = cpRgba(cs.stroke, probe);
-  const fillOpacity = parseFloat(cs.fillOpacity);
-  const strokeOpacity = parseFloat(cs.strokeOpacity);
+  // Face paint comes from the tone ramp at draw time, for both fill and stroke.
+  const fill = type === "face" ? null : cpRgba(cs.fill, probe);
+  const stroke = type === "face" ? null : cpRgba(cs.stroke, probe);
+  const fillOpacity = fill ? parseFloat(cs.fillOpacity) : 1;
+  const strokeOpacity = stroke ? parseFloat(cs.strokeOpacity) : 1;
   const dash = cs.strokeDasharray && cs.strokeDasharray !== "none" ? cs.strokeDasharray.split(/[\s,]+/).map(parseFloat).filter((v) => !Number.isNaN(v)) : null;
   return {
     cs,
     fill: fill ? cpCss(fill, isNaN(fillOpacity) ? 1 : fillOpacity) : null,
-    fillRaw: fill ? cpCss(fill) : null,
+    fillRaw: type === "dot" && fill ? cpCss(fill) : null,
     stroke: stroke ? cpCss(stroke, isNaN(strokeOpacity) ? 1 : strokeOpacity) : null,
     width: parseFloat(cs.strokeWidth) || 0,
     cap: cs.strokeLinecap || "butt",
@@ -366,7 +379,7 @@ function cpGradient(ctx, G) {
   return g;
 }
 
-function cpCompilePart(node, run, probe, unsupported, vary) {
+function cpCompilePart(node, run, probe, unsupported, vary, Path) {
   const ops = [];
   const roleOf = (el) => {
     const name = el === node ? "move" : el.getAttribute("data-r");
@@ -406,7 +419,7 @@ function cpCompilePart(node, run, probe, unsupported, vary) {
       return;
     }
     if (tag === "title" || tag === "desc") return;
-    const style = cpStyle(el, probe);
+    const style = cpStyle(el, probe, type);
     if (!style) return;
     let ownAlpha = alpha;
     let ownRoles = alphaRoles;
@@ -430,8 +443,22 @@ function cpCompilePart(node, run, probe, unsupported, vary) {
       op.align = cs.textAnchor === "middle" ? "center" : cs.textAnchor === "end" ? "right" : "left";
       op.spacing = cs.letterSpacing === "normal" ? "0px" : cs.letterSpacing;
       op.baseline = cs.dominantBaseline === "central" || cs.dominantBaseline === "middle" ? "middle" : cs.dominantBaseline === "hanging" ? "hanging" : "alphabetic";
+    } else if (tag === "path" && el.getAttribute("d")) {
+      // Repeated details (the seat rows in particular) share immutable path data.
+      // The cache belongs to this painter: a native Path2D cannot be read by WebGL.
+      const d = el.getAttribute("d");
+      let shape = probe.paths.get(d);
+      if (!shape) {
+        shape = { path: new Path(d), prog: undefined };
+        probe.paths.set(d, shape);
+      }
+      op.path = shape.path;
+      if (style.nonScaling && style.stroke) {
+        if (shape.prog === undefined) shape.prog = cpProgram(cpPathCommands(d));
+        op.prog = shape.prog;
+      }
     } else {
-      op.path = cpGeometry(el);
+      op.path = cpGeometry(el, Path);
       if (!op.path) {
         unsupported.add(tag);
         return;
@@ -604,6 +631,46 @@ function cpTraceLeft(ctx, d, arena, left, nLeft) {
 
 const cpScratchMatrix = typeof DOMMatrix === "function" ? new DOMMatrix() : null;
 
+// The site can run cpCompilePart at build time. Resolve just the values that
+// belong to this mount: the fade callbacks, the media query and the painter's
+// own Path class. Do not share a recorded WebGL path with a Canvas fallback.
+function cpPlannedParts(plan, vary, Path) {
+  const paths = [];
+  const templates = [];
+  const narrow = matchMedia(plan.media);
+  const shapeOf = (id) => {
+    const spec = plan.shapes[id];
+    if (typeof spec === "string") return { path: new Path(spec), d: spec, prog: undefined };
+    const path = new Path();
+    const [method, args] = spec;
+    if (method === "arc") path.arc(...args);
+    else if (method === "ellipse") path.ellipse(...args);
+    else if (method === "roundRect" && path.roundRect) path.roundRect(...args);
+    else path.rect(...args);
+    return { path, d: null, prog: undefined };
+  };
+  const templateOf = (id) => {
+    const op = plan.templates[id];
+    const style = plan.styles[op.style];
+    const varies = op.varies.map((key) => vary[key]);
+    const rampKey = op.ramp?.map((c) => c.join(",")).join("|");
+    return { ...op, style, varies, rampKey };
+  };
+  return (index) => {
+    const row = (narrow.matches ? plan.small[index] : null) ?? plan.parts[index];
+    const ops = [];
+    for (let i = 0; i < row.length; i += 3) {
+      const id = row[i];
+      const t = templates[id] ??= templateOf(id);
+      const shape = row[i + 2];
+      const s = shape < 0 ? null : (paths[shape] ??= shapeOf(shape));
+      if (s?.d && t.style.nonScaling && t.style.stroke && s.prog === undefined) s.prog = cpProgram(cpPathCommands(s.d));
+      ops.push({ ...t, r: row[i + 1], path: s?.path, prog: s?.prog });
+    }
+    return ops;
+  };
+}
+
 function cpMount(stage, controller, options = {}) {
   return cpMountWith(stage, controller, options, null);
 }
@@ -611,8 +678,12 @@ function cpMount(stage, controller, options = {}) {
 // a380 follow-up r1 (kit-patches.md 31): the same mount with the part compile cut into tasks of about `chunk` parts (on
 // a phone at 4x CPU the one-task compile was 1.1 s); resolves to the painter. Nothing is drawn until it resolves
 async function cpMountAsync(stage, controller, options = {}) {
-  const chunk = options.chunk ?? 40;
-  const yieldTask = () => new Promise((done) => setTimeout(done, 0));
+  // Resolving precompiled parts is much cheaper than reading computed style.
+  // Keep yielding, but avoid a chain of 20 timers on browsers without scheduler.
+  const chunk = options.chunk ?? (controller.canvasPlans ? 120 : 40);
+  // Keep the input and paint opportunities between chunks without chaining dozens of
+  // nested timers on browsers that support scheduler.yield().
+  const yieldTask = () => globalThis.scheduler?.yield?.() ?? new Promise((done) => setTimeout(done, 0));
   const pending = [];
   const painter = cpMountWith(stage, controller, options, pending);
   // (or, with a `pace`, part by part, giving way when it says: the page has something else moving)
@@ -630,7 +701,7 @@ async function cpMountAsync(stage, controller, options = {}) {
   return painter;
 }
 
-function cpMountWith(stage, controller, { keepSvg = false, vary = null, only = null, effects = null, below = null, mask = null, maxRatio = Infinity, grownFaces = true, context = null } = {}, deferred = null) {
+function cpMountWith(stage, controller, { keepSvg = false, vary = null, only = null, effects = null, below = null, mask = null, maxRatio = Infinity, grownFaces = true, context = null, Path = Path2D } = {}, deferred = null) {
   // kit patch 14: the backing store's pixel ratio may be capped (raster cost goes with its square)
   let ratioCap = maxRatio;
   const ratioOf = () => Math.min(ratioCap, window.devicePixelRatio || 1);
@@ -659,20 +730,27 @@ function cpMountWith(stage, controller, { keepSvg = false, vary = null, only = n
     svg.before(canvas);
     // f3-painter: `context` (canvas → a 2D context or a look-alike: kit/gl-painter.mjs) draws the layer elsewhere
     const ctx = context ? context(canvas) : canvas.getContext("2d", { alpha: true, desynchronized: false });
-    const container = svg.querySelector(".iso-parts") ?? svg;
-    for (const node of container.querySelectorAll(":scope > [data-p]")) {
-      const index = Number(node.dataset.p);
+    const plan = controller.canvasPlans?.[name];
+    const planned = plan ? cpPlannedParts(plan, vary, Path) : null;
+    const queue = (index, node) => {
       const effect = effects && effects[runs[index].name];
       // kit patch 11: an effect function keeps the part's compiled drawing as its base, drawn by the drawBase() it receives
       const job = () => {
-        const ops = effect === false ? [] : effect ? [{ effect, base: cpCompilePart(node, runs[index], probe, unsupported, vary) }] : cpCompilePart(node, runs[index], probe, unsupported, vary);
+        const base = effect === false ? [] : planned ? planned(index) : cpCompilePart(node, runs[index], probe, unsupported, vary, Path);
+        const ops = effect ? [{ effect, base }] : base;
         programs[index] = flatten ? ops.map(flatten) : ops;
         if (spinOf) spinOf(index);
       };
       if (deferred) deferred.push(job);
       else job();
+    };
+    if (plan) {
+      for (const key in plan.parts) queue(Number(key), null);
+    } else {
+      const container = svg.querySelector(".iso-parts") ?? svg;
+      for (const node of container.querySelectorAll(":scope > [data-p]")) queue(Number(node.dataset.p), node);
     }
-    layers.push({ name, canvas, ctx, svg });
+    layers.push({ name, canvas, ctx, svg, planned });
   }
   let compileMs = performance.now() - t0;
   let effectRuns = [];
@@ -688,6 +766,7 @@ function cpMountWith(stage, controller, { keepSvg = false, vary = null, only = n
   // forces no layout (getBoundingClientRect was 30% of the busy main thread in the Deck plan on a phone)
   let box = null;
   let fit = 1;
+  const unitAtZoom = (zoom) => Math.round(Math.pow(2, Math.round(Math.log2(fit * zoom) * 4) / 4) * 100) / 100;
   const measure = () => {
     const b = stage.getBoundingClientRect();
     box = { left: b.left, top: b.top, width: b.width, height: b.height };
@@ -720,8 +799,7 @@ function cpMountWith(stage, controller, { keepSvg = false, vary = null, only = n
       const y1 = (ch - base[5]) / base[3];
       controller.cull({ x0: x0 - 4, y0: y0 - 4, x1: x1 + 4, y1: y1 + 4 });
     }
-    const unit = Math.round(Math.pow(2, Math.round(Math.log2(s) * 4) / 4) * 100) / 100;
-    if (controller.setUnit) controller.setUnit(unit);
+    if (controller.setUnit) controller.setUnit(unitAtZoom(view.zoom));
   };
   const resize = (remeasure = true) => {
     forceFull = true;
@@ -845,7 +923,7 @@ function cpMountWith(stage, controller, { keepSvg = false, vary = null, only = n
   const pathOf = (op, d) => {
     if (op.last === d) return op.path;
     op.last = d;
-    op.path = d ? new Path2D(d) : null;
+    op.path = d ? new Path(d) : null;
     stats.parsed++;
     return op.path;
   };
@@ -899,7 +977,7 @@ function cpMountWith(stage, controller, { keepSvg = false, vary = null, only = n
     nonScaling: Boolean(op.style && op.style.nonScaling),
     evenodd: Boolean(op.style && op.style.rule === "evenodd"),
     path: op.path ?? null,
-    prog: op.cmds ? cpProgram(op.cmds) : null,
+    prog: op.prog ?? (op.cmds ? cpProgram(op.cmds) : null),
     cap: op.style ? op.style.cap : "butt",
     join: op.style ? op.style.join : "miter",
     miter: op.style ? op.style.miter : 4,
@@ -940,16 +1018,36 @@ function cpMountWith(stage, controller, { keepSvg = false, vary = null, only = n
   // what a part was last drawn from, by run index: the GL painter copies it from the last frame while nothing it reads has
   // changed (its frame, the view, the tints, its vary alphas and its hubs' turns). Null: a part drawn each time
   const kept = [];
-  let viewVer = 0;
-  let viewWas = "";
-  const keepOf = (index, ops) => {
-    const plain = ops.every((op) => op.kind !== 3 && op.kind !== 4 && op.kind !== 5);
-    const varies = [...new Set(ops.flatMap((op) => op.varies ?? []))];
-    const spun = [...new Set(ops.flatMap((op) => (op.chain ?? []).map((link) => link.spin).filter(Boolean)))];
-    return { ops, plain, varies, was: new Float64Array(varies.length).fill(NaN), spun, turns: spun.map(() => undefined), ver: -1, view: -1, sx: 0, sy: 0, gen: 0, v: 0, nv: 0, i: 0, ni: 0, z: 0, dz: 0 };
+  const lastDrawn = new Int32Array(runs.length).fill(-1);
+  const keepOf = (ops) => {
+    const plain = ops.every((op) => op.kind !== 3 && op.kind !== 4);
+    const varies = [];
+    const spun = [];
+    for (const op of ops) {
+      if (op.varies) for (const fn of op.varies) if (!varies.includes(fn)) varies.push(fn);
+      if (op.chain) for (const link of op.chain) if (link.spin && !spun.includes(link.spin)) spun.push(link.spin);
+    }
+    return { ops, plain, varies, was: new Float64Array(varies.length).fill(NaN), spun, turns: spun.map(() => undefined), ver: -1, view: -1, sx: 0, sy: 0, gen: 0, v: 0, nv: 0, i: 0, ni: 0, z: 0, dz: 0, draws: null };
+  };
+  // A door's highlight or a window light can change every tick while the rest of the
+  // fuselage stays put. Keep adjacent ops with the same opacity inputs together, in order.
+  const splitRun = (ops) => {
+    let spans = null;
+    if (ops.length >= 24) {
+      let start = 0;
+      for (let i = 1; i < ops.length; i++) {
+        const a = ops[start].varies;
+        const b = ops[i].varies;
+        if (a === b || (a && b && a.length === b.length && a.every((fn, j) => fn === b[j]))) continue;
+        (spans ??= []).push(keepOf(ops.slice(start, i)));
+        start = i;
+      }
+      if (spans) spans.push(keepOf(ops.slice(start)));
+    }
+    return { ops, spans, whole: spans ? null : keepOf(ops) };
   };
   /** True while the part draws as it last did; notes what it reads now. */
-  const asBefore = (k, f) => {
+  const asBefore = (k, f, viewVer) => {
     let same = k.ver === f.ver && k.view === viewVer && k.sx === f.sx && k.sy === f.sy;
     k.ver = f.ver;
     k.view = viewVer;
@@ -1002,8 +1100,22 @@ function cpMountWith(stage, controller, { keepSvg = false, vary = null, only = n
     } else ctx.clearRect(0, 0, layer.canvas.width, layer.canvas.height);
     const b0 = base[0];
     const b3 = base[3];
-    const b4 = base[4];
-    const b5 = base[5];
+    let b4 = base[4];
+    let b5 = base[5];
+    // A pan moves every vertex by the same number of device pixels. Keep the origin at which we
+    // tessellated this scale and move the whole batch in the vertex shader. The visible rectangle
+    // still follows the real view. Effects and masks may draw in screen coordinates.
+    const pan = keeps && !effects && !mask && ctx.setPan;
+    if (pan) {
+      if (layer.scale !== b0) {
+        layer.scale = b0;
+        layer.originX = b4;
+        layer.originY = b5;
+      }
+      ctx.setPan(b4 - layer.originX, b5 - layer.originY);
+      b4 = layer.originX;
+      b5 = layer.originY;
+    } else if (ctx.setPan) ctx.setPan(0, 0);
     setT(b0, 0, 0, b3, b4, b5);
     const order = controller.orderIndex(layer.name);
     if (!order) {
@@ -1011,14 +1123,16 @@ function cpMountWith(stage, controller, { keepSvg = false, vary = null, only = n
       return;
     }
     const unitLine = 1 / cssPerUnit;
+    let sameView = false;
     if (keeps) {
       const now = `${b0}|${b3}|${b4}|${b5}|${unitLine}|${growOn}|${tintP}|${tintRgb}`;
-      if (now !== viewWas) {
-        viewWas = now;
-        viewVer++;
+      sameView = now === layer.viewWas;
+      if (!sameView) {
+        layer.viewWas = now;
+        layer.viewVer = (layer.viewVer ?? 0) + 1;
       }
     }
-    const seen = { x0: -b4 / b0 - 4, y0: -b5 / b3 - 4, x1: (layer.canvas.width - b4) / b0 + 4, y1: (layer.canvas.height - b5) / b3 + 4 };
+    const seen = { x0: -base[4] / b0 - 4, y0: -base[5] / b3 - 4, x1: (layer.canvas.width - base[4]) / b0 + 4, y1: (layer.canvas.height - base[5]) / b3 + 4 };
     let curFill = null;
     let curStroke = null;
     let curWidth = -1;
@@ -1032,7 +1146,7 @@ function cpMountWith(stage, controller, { keepSvg = false, vary = null, only = n
     let dashed = false;
     let opCount = 0;
     ctx.globalAlpha = 1;
-    const drawRun = (index, only = null) => {
+    const drawRun = (index, only = null, keep = null) => {
       const ops = only ?? programs[index];
       if (ops === undefined) return;
       const f = frames[index];
@@ -1045,12 +1159,20 @@ function cpMountWith(stage, controller, { keepSvg = false, vary = null, only = n
       // r2-perf (kit-patches.md 36): a run the controller emitted in part (outside the canvas when it was set) is
       // emitted in full now, before it is drawn
       if (f.partial === true) controller.complete(index);
-      let keep = null;
-      if (keeps && only === null) {
-        keep = kept[index];
-        if (keep === undefined || keep.ops !== ops) keep = kept[index] = keepOf(index, ops);
+      // A part moving every frame would record ranges that never get replayed.
+      // Start recording once its geometry and scale have held for two paints.
+      if (only === null && sameView && lastDrawn[index] === f.ver) {
+        let entry = kept[index];
+        if (!entry || entry.ops !== ops) entry = kept[index] = splitRun(ops);
+        if (entry.spans) {
+          for (const span of entry.spans) drawRun(index, span.ops, span);
+          return;
+        }
+        keep = entry.whole;
+      } else if (keeps && only === null) lastDrawn[index] = f.ver;
+      if (keep) {
         if (!keep.plain) keep = null;
-        else if (asBefore(keep, f) && ctx.runCopy(keep)) return;
+        else if (asBefore(keep, f, layer.viewVer) && ctx.runCopy(keep)) return;
         else ctx.runStart();
       }
       const bx = b4 + b0 * (f.sx || 0);
@@ -1203,7 +1325,7 @@ function cpMountWith(stage, controller, { keepSvg = false, vary = null, only = n
           T.d = M[3];
           T.e = M[4];
           T.f = M[5];
-          drawPath = new Path2D();
+          drawPath = new Path();
           drawPath.addPath(path, T);
         }
         if (fill !== null) {
@@ -1375,6 +1497,7 @@ function cpMountWith(stage, controller, { keepSvg = false, vary = null, only = n
       return compileMs;
     },
     // a380 follow-up r1: CSS px per viewBox unit at zoom 1 (the SVG layers' transform zoom uses it)
+    unitAtZoom,
     get fit() {
       return fit;
     },
@@ -1434,9 +1557,20 @@ function cpMountWith(stage, controller, { keepSvg = false, vary = null, only = n
     },
     // kit patch 18 (a380 review round 3): recompile the parts whose run name passes `test` from their live computed
     // styles (a page that moves a CSS variable those parts read, such as a cabin dimmer, re-bakes only them)
-    restyle(test) {
+    restyle(test, { media = false } = {}) {
       let n = 0;
       for (const layer of layers) {
+        if (layer.planned && media) {
+          for (const key in controller.canvasPlans[layer.name].small) {
+            const run = runs[key];
+            if (!test(run.name) || effects?.[run.name]) continue;
+            programs[key] = layer.planned(key).map(flat);
+            n++;
+          }
+          continue;
+        }
+        // Arbitrary CSS edits still read the live cascade.
+        if (layer.planned) controller.ensureSvg(layer.name);
         // the mount removed the SVG (keepSvg off): computed styles need it in the document while it compiles, unseen
         // (opacity 0 on the root, which the compile does not read: visibility:hidden would hide every element from it)
         const attach = !layer.svg.isConnected;
@@ -1451,7 +1585,7 @@ function cpMountWith(stage, controller, { keepSvg = false, vary = null, only = n
           if (!run || !test(run.name)) continue;
           const effect = effects && effects[run.name];
           if (effect) continue;
-          programs[index] = cpCompilePart(node, run, probe, unsupported, vary).map(flat);
+          programs[index] = cpCompilePart(node, run, probe, unsupported, vary, Path).map(flat);
           n++;
         }
         if (attach) {

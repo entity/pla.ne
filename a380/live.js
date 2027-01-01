@@ -99,7 +99,7 @@ let seekRecorded = null; // the state last recorded along a seek
 // ---------------------------------------------------------------------------------------------
 const follow = F.makeFollow(DATA.rules, DATA.groups, TURN);
 let own = true; // the mount's own first render must not overwrite pv.turn
-let mounted = false; // set after the first tick's controller.set: until then onFrame is the mount's own render
+let mounted = false; // set after the first tick's controller.set
 let toolTurn = false; // a tool turned the controller: the next tick must set (never skipped at half rate)
 let toolTickQueued = false;
 let lastSetMs = 0;
@@ -120,10 +120,10 @@ const gearSealed = () => {
 // by about a thousandth of a degree a frame, and the cutaway eases home over many seconds, and each such step solved
 // and painted the airframe again. `reach`: the most viewBox units one unit of the channel moves anything
 const creep = {};
-function heldChannel(name, value, reach) {
+function heldChannel(name, value, reach, minPixels = 0.2) {
   const c = (creep[name] ??= { drawn: value, last: NaN });
   const px = Math.abs(value - c.drawn) * reach * ((stageWidth ?? VB.w) / VB.w) * (pv.zoom || 1) * (window.devicePixelRatio || 1);
-  if (px >= 0.2 || value === c.last || still.matches) c.drawn = value;
+  if (px >= minPixels || value === c.last || still.matches) c.drawn = value;
   c.last = value;
   return c.drawn;
 }
@@ -131,6 +131,9 @@ let lastValues = null;
 let airMoved = true;
 const controller = await (TURN.mountAsync ?? TURN.mount)(stage, DATA.turn, { // fu/perf: two tasks (review r1) fu/perf end
   painter: DATA.painter,
+  // The first tick supplies the live pose before the canvas is shown.
+  deferInitial: DATA.painter === "canvas",
+  canvasPlans: DATA.plan ? { airframe: DATA.plan } : null,
   canvasLayers: DATA.painter === "canvas" ? ["airframe"] : undefined,
   onHold: () => {
     hold("tool");
@@ -144,6 +147,7 @@ const controller = await (TURN.mountAsync ?? TURN.mount)(stage, DATA.turn, { // 
       const air = c.values.air;
       if (typeof air === "number" && Math.abs(air - pv.turn) > 1e-9) {
         pv.turn = air;
+        dragTarget = null;
         turnTarget = null;
         toolTurn = true;
         // the vary alphas (nav sectors, the lit panes, fades) follow the tool's turn before the tool reads the page:
@@ -166,6 +170,7 @@ const controller = await (TURN.mountAsync ?? TURN.mount)(stage, DATA.turn, { // 
 });
 A3.controller = controller;
 own = false;
+/*@airframe-plan@*/
 const glInfo = A3GL.init({ stage, controller, data: DATA.gl, light: LIGHT });
 A3.glInfo = glInfo;
 // a restored WebGL context (gl/harness.js rebuilt its programs): redraw from the current pose
@@ -247,7 +252,13 @@ if (typeof ResizeObserver === "function")
     figureOf.classList.toggle("a3-compact", compact); // the legend's touch-size buttons (a380.css)
     measureRoom();
     shown = "";
-    stageWidth = stage.getBoundingClientRect().width; // the composition's CSS px (applyView)
+    const width = stage.getBoundingClientRect().width; // the composition's CSS px (applyView)
+    // A paused figure can be asleep. Give the lights and their mask the new canvas size as well.
+    if (stageWidth !== null && stageWidth !== width) {
+      airMoved = true;
+      if (loopMade) wake();
+    }
+    stageWidth = width;
   }).observe(plate);
 const rateTag = (short = false) => {
   if (pv.paused) return " · paused";
@@ -407,7 +418,8 @@ let wasSettled = true;
 const IDLE_MS = 30000; // DESIGN §7.6: the tour resumes after 30 s without input
 const IDLE_WAIT_MAX = 150000; // a phase that can never settle (stopped on the runway with the engines off) still resumes
 function hold(why) {
-  if (pv.mode !== "hold") pv.mode = "hold";
+  const entering = pv.mode !== "hold";
+  if (entering) pv.mode = "hold";
   clearTimeout(idleTimer);
   // a tool (drive.mjs, turn-check) holding the controller is not a reader: the tour does not resume under it, so a
   // slow verification session is not turned away from the bearing it set
@@ -415,7 +427,9 @@ function hold(why) {
   holdAt = performance.now();
   wasSettled = heldSettled();
   if (idleArmed) idleTimer = armIdle(IDLE_MS);
-  syncLegend();
+  // Every pointer move over the aircraft renews the idle timer. Once held, hovering changes no controls.
+  if (entering || why !== "hover") syncLegend();
+  return entering;
 }
 /** The held phase has finished what it was asked to do: no seek, no engine start, its goals met (the gate: doors still). */
 function heldSettled() {
@@ -902,6 +916,19 @@ const GOV_SLOW = 26; // ms a frame: under about 38 fps
 const GOV_STEP = 12; // slow frames in a row before a step down
 const GOV_PROBE = 30; // frames measured after a step down (the first 6 skipped: the resize and the lines' fade)
 const GOV_HOLD = 1800; // frames a step that did not pay is not tried again
+// Infer a fast display from real animation callbacks (never a manual tick). Keep the evidence
+// through a busy turn, but let it expire if the window moves to a slower display.
+let fastSamples = 0;
+let fastUntil = 0;
+let fastHold = 0;
+function observeRefresh(now, intervalMs) {
+  if (intervalMs >= 3 && intervalMs <= 10) {
+    if (++fastSamples >= 8) {
+      fastUntil = now + 3000;
+      fastSamples = 0;
+    }
+  } else if (fastSamples > 0) fastSamples--;
+}
 function governFrame(intervalMs) {
   if (GOV.force !== null) {
     GOV.level = Math.max(0, Math.min(GOV_LEVELS.length - 1, GOV.force));
@@ -912,6 +939,7 @@ function governFrame(intervalMs) {
     return;
   }
   if (!(intervalMs > 0 && intervalMs < 1000)) return; // a stall or a wake, not a frame
+  if (fastHold > 0) fastHold--;
   if (GOV.capFor > 0 && --GOV.capFor === 0) GOV.cap = GOV_LEVELS.length - 1;
   if (GOV.probe > 0) {
     GOV.probe--;
@@ -920,14 +948,22 @@ function governFrame(intervalMs) {
     if (GOV.probe === 0 && !(GOV.ema < 0.9 * GOV.before)) {
       GOV.steps.push(`${GOV.level}: ${GOV.before.toFixed(1)} → ${GOV.ema.toFixed(1)} ms, undone`);
       GOV.level--;
-      GOV.cap = GOV.level;
-      GOV.capFor = GOV_HOLD;
+      // A failed early trial must not block the regular fallback if the load later rises.
+      if (GOV.before <= GOV_SLOW) fastHold = GOV_HOLD;
+      else {
+        GOV.cap = GOV.level;
+        GOV.capFor = GOV_HOLD;
+      }
     } else if (GOV.probe === 0) GOV.steps.push(`${GOV.level}: ${GOV.before.toFixed(1)} → ${GOV.ema.toFixed(1)} ms, kept`);
     if (GOV.steps.length > 20) GOV.steps.shift();
     return;
   }
   GOV.ema = GOV.ema ? 0.8 * GOV.ema + 0.2 * intervalMs : intervalMs;
-  GOV.slow = GOV.ema > GOV_SLOW ? GOV.slow + 1 : 0;
+  // On a high-refresh screen a sustained 12.5 ms is already 1.5 frames at 120 Hz.
+  // Only try the first (2x to 1.5x) raster step early, and only if it saves pixels.
+  // The usual probe must still demonstrate a 10% gain. Keep all line detail.
+  const fast = GOV.level === 0 && !fastHold && last < fastUntil && canvas?.ratio > GOV_LEVELS[1].ratio;
+  GOV.slow = GOV.ema > (fast ? 12.5 : GOV_SLOW) ? GOV.slow + 1 : 0;
   if (GOV.slow >= GOV_STEP && GOV.level < GOV.cap) {
     GOV.before = GOV.ema;
     GOV.level++;
@@ -956,6 +992,7 @@ const CABIN_RUN = (name) => name.startsWith("cabin."); // fu/perf: the tinted ru
 let readerCabin = 0; // the reader's own cutaway
 let tourCut = false; // the cutaway shown now was opened by the tour
 A3.actions.cutaway = () => {
+  if (transit) transit.cabinFrom = undefined; // a manual toggle takes over the roof, even mid-zoom
   pv.cabinTarget = pv.cabinTarget > 0.5 ? 0 : 1;
   tourCut = false;
   if (!inspect) readerCabin = pv.cabinTarget;
@@ -1381,46 +1418,59 @@ for (const b of legendButtons) {
 // pointer: drag to turn with inertia (DESIGN §7.2); picking and click actions are I's
 // ---------------------------------------------------------------------------------------------
 let drag = null;
+let dragTarget = null; // newest sample, even if the pointer lifts before the next frame
 let omega = 0; // deg/s, inertia
 const OMEGA_MAX = 240; // fu/r2-interaction: deg/s at release (sort review: a 330°/s flick coasted 374°)
+const FLICK_MS = 80;
 let turnTarget = null;
 stage.style.touchAction = "pan-y pinch-zoom"; // fu/f3-interaction: a pinch zooms the page, never stuck
 stage.addEventListener("pointerdown", (e) => {
-  if (e.button !== 0) return;
-  drag = { id: e.pointerId, start: controller.angleAt(e.clientX, e.clientY, 0, "air"), from: pv.turn, captured: false, last: performance.now(), lastTurn: pv.turn };
+  if (e.button !== 0 || !e.isPrimary || drag?.captured) return;
+  const from = dragTarget ?? pv.turn;
+  drag = { id: e.pointerId, start: controller.angleAt(e.clientX, e.clientY, 0, "air"), from, captured: false, last: e.timeStamp, lastTurn: from, speed: 0 };
 });
-stage.addEventListener("pointermove", (e) => {
+function moveDrag(e) {
   if (!drag || e.pointerId !== drag.id) return;
+  // The mouse can re-enter without a pointerup after being released outside the window.
+  if (e.type === "pointermove" && e.pointerType === "mouse" && !(e.buttons & 1)) return endDrag(e);
+  if (drag.x === e.clientX && drag.y === e.clientY) return;
   const a = controller.angleAt(e.clientX, e.clientY, 0, "air");
   const d = a - drag.start;
   if (!drag.captured && Math.abs(d) > 1.5) {
     drag.captured = true;
     stage.setPointerCapture(e.pointerId);
+    omega = 0;
+    turnTarget = null;
     hold("drag");
     endTransit(); // the reader turns: the zoom eases to the view from where it is
   }
   if (drag.captured) {
-    turnTarget = drag.from + d;
-    const now = performance.now();
-    const dt = Math.max(1e-3, (now - drag.last) / 1000);
+    dragTarget = drag.from + d;
+    // The renderer can deliver two moves back to back. Use their input
+    // timestamps so time spent drawing never turns a slow drag into a flick.
+    const dt = Math.max(1e-3, (e.timeStamp - drag.last) / 1000);
     // fu/f3-interaction: the flick's speed is smoothed over time (τ 50 ms), not per event: 0.3 a move was 0.3 per 16 ms on
     // a 60 Hz pointer and the same share per 4 ms on a 240 Hz pen or touch screen (a flick's coast depended on the rate)
     const share = 1 - Math.exp(-dt / 0.05);
-    omega += share * ((turnTarget - drag.lastTurn) / dt - omega);
-    drag.last = now;
-    drag.lastTurn = turnTarget;
+    drag.speed += share * ((dragTarget - drag.lastTurn) / dt - drag.speed);
+    drag.last = e.timeStamp;
+    drag.lastTurn = dragTarget;
+    drag.x = e.clientX;
+    drag.y = e.clientY;
     wake();
   }
-});
+}
+stage.addEventListener("pointermove", moveDrag);
 const endDrag = (e) => {
   if (!drag || e.pointerId !== drag.id) return;
+  const released = drag.captured && e.type === "pointerup";
+  const recent = e.timeStamp - drag.last < FLICK_MS;
+  if (released) moveDrag(e);
   // fu/f3-interaction: a cancel (the browser took the gesture: a pinch, a vertical page scroll) never flicks
-  if (drag.captured && !still.matches && e.type !== "pointercancel" && performance.now() - drag.last < 80) {
-    turnTarget = null;
-    omega = clamp(omega, -OMEGA_MAX, OMEGA_MAX); // fu/r2-interaction: a flick coasts at most about 290° (τ 1.2 s)
+  if (released && recent && !still.matches) {
+    omega = clamp(drag.speed, -OMEGA_MAX, OMEGA_MAX); // fu/r2-interaction: a flick coasts at most about 290° (τ 1.2 s)
   } else omega = 0;
   if (!drag.captured) {
-    omega = 0;
     // a click (or a tap) that did not turn the stage more than 1.5°: name the part, and run its action on a click
     // with a fine pointer or on a second tap of the same part with a coarse one
     if (e.type === "pointerup") {
@@ -1450,9 +1500,14 @@ const endDrag = (e) => {
   }
   drag = null;
   wake();
+  if (released) queueHover(e);
 };
 stage.addEventListener("pointerup", endDrag);
 stage.addEventListener("pointercancel", endDrag);
+stage.addEventListener("lostpointercapture", (e) => {
+  // A touch can transfer implicit capture from a child to the stage.
+  if (e.target === stage) endDrag(e);
+});
 
 // ---------------------------------------------------------------------------------------------
 // keyboard (DESIGN §7.3)
@@ -1606,8 +1661,7 @@ const textOf = (L) => {
   }
 };
 const deckSvg = stage.querySelector('svg[data-live="deck"]');
-const toView = (clientX, clientY) => {
-  const box = deckSvg.getBoundingClientRect();
+const toView = (clientX, clientY, box = deckSvg.getBoundingClientRect()) => {
   const vb = deckSvg.viewBox.baseVal;
   const x = vb.x + ((clientX - box.left) / box.width) * vb.width;
   const y = vb.y + ((clientY - box.top) / box.height) * vb.height;
@@ -1639,8 +1693,8 @@ function runFaded(i) {
   const list = fadeClassesOf(i);
   return Boolean(list && list.some((cls) => (alpha[cls] ?? 1) < 0.5));
 }
-function pickAt(clientX, clientY) {
-  const [x, y] = toView(clientX, clientY);
+function pickAt(clientX, clientY, box) {
+  const [x, y] = toView(clientX, clientY, box);
   // fu/r1-interiors: while the Deck plan shows, its seat blocks, monuments and doors are picked (parts/cabin-plan.mjs)
   if ((pv.deckPlan ?? 0) > 0.5 && A3.pickPlan) return A3.pickPlan(x, y);
   // fu/r1-interiors end
@@ -1653,22 +1707,7 @@ function pickAt(clientX, clientY) {
     const f = frames[i];
     const n = f && f.hullN;
     if (!n || n < 3) continue;
-    const name = runs[i].name;
-    if (runFaded(i)) continue;
-    const h = f.hull;
-    let sign = 0;
-    let inside = true;
-    for (let j = 0; j < n && inside; j++) {
-      const ax = h[2 * j];
-      const ay = h[2 * j + 1];
-      const bx = h[2 * ((j + 1) % n)];
-      const by = h[2 * ((j + 1) % n) + 1];
-      const c = (bx - ax) * (y - ay) - (by - ay) * (x - ax);
-      if (Math.abs(c) < 1e-9) continue;
-      if (!sign) sign = Math.sign(c);
-      else if (Math.sign(c) !== sign) inside = false;
-    }
-    if (inside && labelOf(name)) return name;
+    if (inHull(f.hull, n, x, y) && !runFaded(i) && labelOf(runs[i].name)) return runs[i].name;
   }
   return null;
 }
@@ -1884,27 +1923,29 @@ const showLabel = (name) => {
 };
 let pickQueued = null;
 let hoverAt = null; // the fine pointer's last position over the stage: re-picked while the stage moves under it
-stage.addEventListener("pointermove", (e) => {
-  if (drag && drag.captured) return;
+function refreshHover(fromPointer, box) {
+  const name = pickAt(hoverAt.x, hoverAt.y, box);
+  // Only an actual move renews the reader's hold and speaks the name.
+  const enteredHold = fromPointer && name && hold("hover");
+  if (name !== (picked && !picked.leaving ? picked.name : null)) {
+    pointerPick = fromPointer && Boolean(name);
+    showLabel(name);
+  }
+  return enteredHold;
+}
+function queueHover(e) {
   if (e.pointerType !== "mouse" && e.pointerType !== "pen") return;
   hoverAt = { x: e.clientX, y: e.clientY };
-  if (pickQueued) return;
+  if (drag?.captured || pickQueued !== null) return;
   pickQueued = requestAnimationFrame(() => {
     pickQueued = null;
-    if (!hoverAt) return;
-    const name = pickAt(hoverAt.x, hoverAt.y);
-    // hovering a part is input: the tour holds (motion.md, "Idle tour"), and resumes 30 s after the last input
-    if (name) {
-      hold("hover");
-      wake();
-    }
-    if (name !== (picked && !picked.leaving ? picked.name : null)) {
-      pointerPick = true; // fu/r2-interaction: a real move speaks the name
-      showLabel(name);
-    }
+    if (!hoverAt || drag?.captured) return;
+    if (refreshHover(true)) wake();
   });
-});
-stage.addEventListener("pointerleave", () => {
+}
+stage.addEventListener("pointermove", queueHover);
+stage.addEventListener("pointerleave", (e) => {
+  if (drag && !drag.captured && e.pointerId === drag.id) drag = null;
   hoverAt = null;
   showLabel(null);
 });
@@ -1970,7 +2011,8 @@ const VIEW_ORDER = ["cockpit", "first", "upper", "main", "engine2", "wing-gear",
 const VIEWS = (DATA.inspect ?? []).slice().sort((a, b) => (VIEW_ORDER.indexOf(a.id) + 99) % 99 - ((VIEW_ORDER.indexOf(b.id) + 99) % 99));
 let inspect = null;
 let inspectCabin = 0;
-let transit = null; // a view change in progress: { from, to, t, turn0, turn1, zFrom, zMid, dOut, dTurn, dIn, c0 }
+// After the zoom-out, dTurn is the wait before zooming in and dAim is the full time to turn and centre the view.
+let transit = null;
 const smootherStep = (x) => {
   const t = clamp(x, 0, 1);
   return t * t * t * (t * (6 * t - 15) + 10);
@@ -2003,30 +2045,43 @@ function transitTurn(dt) {
     T.named = true;
     nameView(T.to);
   }
-  const u = clamp((T.t - T.dOut) / Math.max(1e-6, T.dTurn), 0, 1);
-  pv.turn = T.turn0 + (T.turn1 - T.turn0) * smootherStep(u);
-  if (T.t >= T.dOut + T.dTurn + T.dIn) {
+  // The camera centres its anchor and turns together, even when the zoom starts during the turn.
+  T.aim = smootherStep((T.t - T.dOut) / Math.max(1e-6, T.dAim));
+  pv.turn = T.turn0 + (T.turn1 - T.turn0) * T.aim;
+  if (T.t >= T.duration) {
     pv.turn = T.turn1;
     if (inspect) T.done = true; // applyView lands on the view, then drops the transit
     else transit = null;
   }
 }
+// Zoom depends only on the clock. The centre needs the new pose's anchor.
+function transitZoom(T) {
+  if (T.t < T.dOut) {
+    const a = Math.log(T.zFrom);
+    return Math.exp(a + (Math.log(T.zMid) - a) * smootherStep(T.t / T.dOut));
+  }
+  const elapsed = T.t - T.dOut - T.dTurn;
+  if (elapsed < 0) return T.zMid;
+  const a = Math.log(T.zMid);
+  const x = T.dIn > 0 ? smootherStep(elapsed / T.dIn) : 1;
+  return Math.exp(a + (Math.log(T.to.zoom) - a) * x);
+}
 /** The transit's zoom and centre now: [zoom, cx, cy]. */
-function transitView(T) {
+function transitView(T, z) {
   const lerp = (a, b, x) => a + (b - a) * x;
   const from = T.from ? viewCentre(T.from) ?? T.c0 : T.c0;
   const to = viewCentre(T.to) ?? from;
   if (T.t < T.dOut) {
     // from where the window is (a change during a change) onto the old view's anchor, zooming out
     const x = smootherStep(T.t / T.dOut);
-    return [Math.exp(lerp(Math.log(T.zFrom), Math.log(T.zMid), x)), lerp(T.c0[0], from[0], x), lerp(T.c0[1], from[1], x)];
+    return [z, lerp(T.c0[0], from[0], x), lerp(T.c0[1], from[1], x)];
   }
-  if (T.t < T.dOut + T.dTurn) {
-    const x = smootherStep((T.t - T.dOut) / T.dTurn);
-    return [T.zMid, lerp(from[0], to[0], x), lerp(from[1], to[1], x)];
+  if (T.aim < 1) {
+    // Ease the remaining offset in screen pixels so zooming never pushes the anchor away.
+    const left = (1 - T.aim) * Math.min(1, T.zMid / z);
+    return [z, lerp(to[0], from[0], left), lerp(to[1], from[1], left)];
   }
-  const x = T.dIn > 0 ? smootherStep((T.t - T.dOut - T.dTurn) / T.dIn) : 1;
-  return [Math.exp(lerp(Math.log(T.zMid), Math.log(T.to.zoom), x)), to[0], to[1]];
+  return [z, to[0], to[1]];
 }
 const VB = (() => {
   const vb = deckSvg.viewBox.baseVal;
@@ -2051,6 +2106,13 @@ function inspectStep(dir, id) {
   if (i < 0 || i >= VIEWS.length) return leaveInspect();
   const v = VIEWS[i];
   const from = inspect ? inspect.view : null;
+  const want = F.turnOfBearing(v.bearing);
+  const toTurn = pv.turn + (((((want - pv.turn) % 360) + 540) % 360) - 180);
+  const turnBy = Math.abs(toTurn - pv.turn);
+  // Many parts share a destination. Show the second seat's label without restarting the same zoom.
+  // After a manual turn the reader can still centre the view again.
+  const centred = turnBy < 0.01 && turnTarget === null && !omega;
+  if (from === v && (transit?.to === v || (centred && pv.cabinTarget === (v.cutaway ? 1 : 0)))) return;
   // the reader's cutaway, restored on leave. fu/r2-interaction (sort review): not the tour's (pv.cabinTarget at the gate
   // is the tour's while it shows its cutaway): Inspect takes the cutaway over, a view with cutaway 0 closes it, and
   // leaving restores the reader's own choice
@@ -2060,23 +2122,30 @@ function inspectStep(dir, id) {
   }
   inspect = { view: v, index: i };
   readoutView = { label: v.label, index: i, count: VIEWS.length }; // fu/f4-interaction
-  const want = F.turnOfBearing(v.bearing);
-  const toTurn = pv.turn + (((((want - pv.turn) % 360) + 540) % 360) - 180);
   omega = 0;
   // follow-up review 1: the turn eased in 0.12 s while the zoom took 0.6 s and more, so Cockpit → First swept about 106°
   // across empty platter, a flap and a nacelle at 20×. A view change now goes through a zoomed-out midpoint: out to at
   // most 2×, then the turn, then in to the new view (reduced motion jumps)
-  if (!still.matches && (Math.abs(toTurn - pv.turn) > 3 || from)) {
+  if (!still.matches && (turnBy > 3 || from !== v)) {
     turnTarget = null;
     const zFrom = Math.max(1, env.zoom.x);
+    // The tour holds at 45°, only 10° from Upper deck. Zoom while turning from there, easing back to a
+    // separate turn at the initial gate angle (45° away). Keep the midpoint when changing close-ups.
+    const upper = v.id === "upper";
+    let overlap = !from && turnBy <= 3 ? 1 : 0;
+    if (!from && upper && zFrom <= 2) overlap = 1 - smooth(10, 45, turnBy);
+    const direct = overlap === 1;
     // a view that fades parts (by zoom, build.mjs INSPECT_FADE; the Deck plan's ghost) hands over at 1× so nothing
     // pops; the others at 2×. The old view stays named (its fades held) until the zoom-out ends
     const fades = (x) => x && FADING_VIEWS.has(x.id);
-    const zMid = fades(from) || fades(v) ? 1 : Math.min(zFrom, v.zoom, 2);
-    transit = { from, to: v, t: 0, turn0: pv.turn, turn1: toTurn, zFrom, zMid: Math.min(zFrom, zMid), c0: [env.cx.x, env.cy.x], named: false };
+    const zMid = direct ? zFrom : fades(from) || fades(v) ? 1 : Math.min(zFrom, v.zoom, 2);
+    transit = { from, to: v, direct, t: 0, turn0: pv.turn, turn1: toTurn, zFrom, zMid, c0: [env.cx.x, env.cy.x], named: false };
     transit.dOut = transit.zFrom > transit.zMid * 1.01 ? 0.25 + 0.22 * Math.log(transit.zFrom / transit.zMid) : 0;
-    transit.dTurn = Math.abs(toTurn - pv.turn) > 0.5 ? 0.3 + 0.0045 * Math.abs(toTurn - pv.turn) : 0;
-    transit.dIn = v.zoom > transit.zMid * 1.01 ? 0.25 + 0.22 * Math.log(v.zoom / transit.zMid) : 0;
+    transit.dTurn = turnBy > 0.5 ? (0.3 + 0.0045 * turnBy) * (1 - overlap) : 0;
+    transit.dIn = direct || v.zoom > zMid * 1.01 ? 0.25 + 0.22 * Math.abs(Math.log(v.zoom / zMid)) : 0;
+    transit.dAim = transit.dTurn + overlap * transit.dIn;
+    transit.duration = transit.dOut + transit.dTurn + transit.dIn;
+    if (upper && pv.cabin < 1) transit.cabinFrom = pv.cabin;
   } else {
     transit = null;
     turnTarget = toTurn;
@@ -2107,6 +2176,7 @@ Object.assign(A3.inspect, { step: (dir, id) => (inspectStep(dir, id), wake()), l
 A3.tick = (turn) => {
   if (typeof turn !== "number") return wake();
   pv.turn = turn;
+  dragTarget = null;
   turnTarget = null;
   omega = 0;
   if (frame) cancelAnimationFrame(frame);
@@ -2220,11 +2290,12 @@ function composeOffset() {
   return clamp(off, 0, COMPOSE_MAX);
 }
 const STAGE_OVERSCALE = 1.15; // fu/f4-interaction: a380.css's narrow-layout stage width (115%)
-function applyView(dt, calm) {
+const stageZoom = (zoom) => Math.max(1, compact ? zoom / STAGE_OVERSCALE : zoom);
+function applyView(dt, calm, pathZoom, setRan) {
   let zoom = 1;
   let cx = VB.w / 2;
   let cy = VB.h / 2 + composeOffset();
-  if (inspect) {
+  if (inspect && !transit) {
     const v = inspect.view;
     zoom = v.zoom;
     const c = viewCentre(v);
@@ -2232,7 +2303,7 @@ function applyView(dt, calm) {
   }
   if (transit && inspect) {
     // the view change's own path (inspectStep): no spring, so nothing lags the turn
-    const [z, x, y] = transitView(transit);
+    const [z, x, y] = transitView(transit, pathZoom);
     env.zoom.x = z;
     env.cx.x = x;
     env.cy.x = y;
@@ -2261,17 +2332,22 @@ function applyView(dt, calm) {
   // margin; zoomed into a view that crop fell on the subject (review: the Cockpit's side windshield frames ran off the
   // plate). The window zooms 1.15x less there, so a view shows what it shows on a wide card. pv.zoom (the views' fades)
   // keeps the view's own zoom. Continuous: 1x until the zoom passes 1.15
-  const z = Math.max(1, compact ? env.zoom.x / STAGE_OVERSCALE : env.zoom.x);
+  const z = stageZoom(env.zoom.x);
   pv.zoom = Math.max(1, env.zoom.x);
   // keep the zoomed window inside the plate (no empty margin beyond the viewBox edges)
   const hw = VB.w / (2 * z);
   const hh = VB.h / (2 * z);
   const X = clamp(env.cx.x, hw, VB.w - hw);
-  const Y = clamp(env.cy.x, hh, VB.h - hh + COMPOSE_MAX);
+  // Between turns the framing spring can move by hundredths of a pixel for
+  // seconds. Keep integrating it, but redraw all layers together only once
+  // the change reaches a tenth of a device pixel or the spring comes to rest.
+  const centreY = clamp(env.cy.x, hh, VB.h - hh + COMPOSE_MAX);
+  const settling = !setRan && !inspect && pv.zoom === 1 && !viewSnapped && env.cy.v !== 0;
+  const Y = heldChannel("viewY", centreY, 1, settling ? 0.1 : 0);
   const key = `${z.toFixed(4)}|${X.toFixed(2)}|${Y.toFixed(2)}|${canvas && canvas.fit ? canvas.fit : ""}`; // fu/perf: the fit too (the SVG layers' transform) fu/perf end
   viewNow[0] = z; // f4-perf
   viewNow[1] = X;
-  viewNow[2] = Y; // f4-perf end
+  viewNow[2] = centreY; // the governor measures the spring, independent of paint frequency
   if (key === lastView) return;
   lastView = key;
   const box = [X - hw, Y - hh, 2 * hw, 2 * hh];
@@ -2310,12 +2386,18 @@ let lastBearingT = 0;
 let lastFadeKey = ""; // which fade classes hold their parts under half (picking): a change re-picks under the pointer
 let modelChanged = true;
 loopMade = true;
-let warming = typeof A3RT_CARRY !== "undefined" && Boolean(A3RT_CARRY && A3RT_CARRY.take); // a theme switch's figure, built and warmed under the one it replaces: its loop waits
+const carry = typeof A3RT_CARRY !== "undefined" ? A3RT_CARRY : null;
+let warming = Boolean(carry?.snapshot); // the replacement waits while the old figure runs
 function wake() {
   if (!frame && visible && !warming) frame = requestAnimationFrame(tick);
 }
 function tick(now) {
+  if (frame && last && !toolTurn) observeRefresh(now, now - last);
   frame = 0;
+  // Read the viewport before writing SVG paths. During a coast a late
+  // bounding-rect read forces layout on every frame. The pick still uses
+  // the new camera and the new projected hulls, after the pose is drawn.
+  const hoverBox = hoverAt && !drag ? deckSvg.getBoundingClientRect() : undefined;
   // dt is clamped for stability only (a tab returning from the background), not to 1/30 s: below 30 fps the figure
   // kept its timeline only at 30 fps and ran in slow motion. The model substeps at ≤ 1/30 model-s anyway (§7.1)
   const dtRaw = last ? Math.max(0, (now - last) / 1000) : 1 / 60;
@@ -2328,6 +2410,8 @@ function tick(now) {
   last = now;
   const calm = still.matches;
   // 2. tour, input targets
+  const directTurn = dragTarget;
+  dragTarget = null;
   if (pv.mode === "tour" && !calm && !pv.seek) {
     pv.tourT = Math.min(pv.tourT + dt, F.LOOP - 1e-3);
     const want = F.turnOfBearing(F.tourBearing(pv.tourT));
@@ -2346,12 +2430,16 @@ function tick(now) {
     transitTurn(dt);
     turnTarget = null;
     omega = 0;
+  } else if (directTurn !== null) {
+    // Follow the pointer in this frame. The 120 ms easing belongs to key
+    // commands and automatic turns. Coast only after drawing the release.
+    pv.turn = directTurn;
   } else if (turnTarget !== null) {
     const k = calm ? 1 : 1 - Math.exp(-dt / 0.12);
     pv.turn += (turnTarget - pv.turn) * k;
     if (Math.abs(turnTarget - pv.turn) < 0.01) {
       pv.turn = turnTarget;
-      if (!drag) turnTarget = null;
+      turnTarget = null;
     }
   } else if (Math.abs(omega) > 0.5 && !calm) {
     pv.turn += omega * dt;
@@ -2517,7 +2605,13 @@ function tick(now) {
     syncLegend();
   }
   // page values eased
-  settle(env.cabin, pv.cabinTarget, dt, 2.5, calm);
+  if (transit?.cabinFrom !== undefined && !calm) {
+    // The roof tables already ease each lift. Run their shared channel with the camera from its current
+    // position. The ordinary spring still leaves the upper crown shut long after the camera arrives.
+    const progress = transit.done ? 1 : transit.t / transit.duration;
+    env.cabin.x = transit.cabinFrom + (1 - transit.cabinFrom) * progress;
+    env.cabin.v = 0;
+  } else settle(env.cabin, pv.cabinTarget, dt, 2.5, calm);
   // fu/perf: the cutaway snaps home with under 0.004 of its travel left: the crowns' remaining travel is 500·d² kit units
   // (both ends ease), under 0.01 units, a tenth of a device pixel at 6x zoom; the 1e-4 snap kept the page at 30 fps for
   // 15 s after the cut looked still (review r1)
@@ -2566,11 +2660,14 @@ function tick(now) {
     if (e !== BASE_ELEVATION || (lastValues && lastValues.$elevation !== undefined && lastValues.$elevation !== BASE_ELEVATION)) values.$elevation = e;
     pv.elevation = e;
   } // fu/f4-interiors end
-  const omegaNow = inspect ? 0 : Math.abs(omega) + (pv.mode === "tour" ? 30 : 0);
+  // Pointer capture survives a stationary hold. Once a flick is no longer
+  // possible, restore detail and let the loop sleep. The next move wakes it.
+  const dragging = drag?.captured && (directTurn !== null || now - drag.last < FLICK_MS);
+  const omegaNow = inspect ? 0 : Math.abs(dragging ? drag.speed : omega) + (pv.mode === "tour" ? 30 : 0);
   settle(env.detail, Math.min(1 - smooth(120, 240, omegaNow), restTicks >= 6 ? 1 : GOV_LEVELS[GOV.level].detail), dt, 0.25, calm); // f3-perf: the governor's line level while moving f3-perf end
   // half rate never skips an input's frame: under reduced motion there is one tick per input, so a skipped set()
   // left the airframe (and the GL anchors) on the previous pose; a tool turn sets at once too
-  if (inspect || calm || toolTurn) half = false;
+  if (inspect || calm || toolTurn || directTurn !== null) half = false;
   // fu/perf: a free group's pose ({R, t}) is compared by value: follow() builds a new one every frame, and by identity a
   // settled cutaway re-set, repainted and redrew GL every frame and the page never slept (review r1)
   const samePose = (a, b) => a === b || (Boolean(a) && Boolean(b) && Boolean(a.R) && Boolean(b.R) && a.R.every((x, i) => Math.abs(x - b.R[i]) <= 1e-9) && a.t.every((x, i) => Math.abs(x - b.t[i]) <= 1e-9));
@@ -2588,11 +2685,15 @@ function tick(now) {
     controller.hide(sealed ? stowedRuns : null);
     toolTurn = true; // drawn now, whatever moved
   }
+  const pathZoom = transit && inspect ? transitZoom(transit) : null;
   if ((changed || toolTurn) && (!half || frameIndex % 2 === 0)) {
     setRan = true;
     own = true;
     const t0 = performance.now();
-    controller.set(values, { detail: env.detail.x });
+    // Crossing a sampling boundary during Inspect used to draw all the round parts
+    // twice, once for the turn and again for the zoom a few lines later in applyView.
+    const unit = pathZoom !== null ? canvas?.unitAtZoom?.(stageZoom(pathZoom)) : undefined;
+    controller.set(values, { detail: env.detail.x, unit });
     lastDetail = env.detail.x; // f3-perf f3-perf end
     lastSetMs = performance.now() - t0;
     if (!inspect) measureFigureTop(); // the composition follows the pose (applyView)
@@ -2620,7 +2721,7 @@ function tick(now) {
   // f3-perf end
   // Inspect: the view follows its centre each frame
   if (!skipped) { // f3-perf
-    applyView(viewDt, calm);
+    applyView(viewDt, calm, pathZoom, setRan);
     viewDt = 0; // f3-perf
   } // f3-perf
   // 6. deck every frame
@@ -2695,7 +2796,7 @@ function tick(now) {
   viewPrev[0] = viewNow[0];
   viewPrev[1] = viewNow[1];
   viewPrev[2] = viewNow[2];
-  const stillTick = !drag && !(Math.abs(pv.turn - restTurn) > 1e-3) && (viewSnapped || viewStep < Math.max(0.05, 2 * dt)); // a view under 2 CSS px a second: a spring's tail
+  const stillTick = !dragging && !(Math.abs(pv.turn - restTurn) > 1e-3) && (viewSnapped || viewStep < Math.max(0.05, 2 * dt)); // a view under 2 CSS px a second: a spring's tail
   viewSnapped = false;
   restTicks = stillTick ? restTicks + 1 : 0;
   GOV.rest = restTicks; // f4-perf: for the tools (devices.mjs, drives): still ticks so far
@@ -2742,9 +2843,15 @@ function tick(now) {
   for (const cls of FADE_CLASSES) fadeKey += (alpha[cls] ?? 1) < 0.5 ? "0" : "1";
   const fadesMoved = fadeKey !== lastFadeKey;
   lastFadeKey = fadeKey;
-  if (hoverAt && !drag && (setRan || (viewMoved && !deferred) || fadesMoved)) { // f3-perf: !deferred
-    const name = pickAt(hoverAt.x, hoverAt.y);
-    if (name !== (picked && !picked.leaving ? picked.name : null)) showLabel(name);
+  if (hoverAt && !drag && (pickQueued !== null || setRan || (viewMoved && !deferred) || fadesMoved)) {
+    // A move or release can already have a pick queued for this same frame.
+    // Consume it here so it cannot read layout again after the SVG writes.
+    const fromPointer = pickQueued !== null;
+    if (fromPointer) {
+      cancelAnimationFrame(pickQueued);
+      pickQueued = null;
+    }
+    refreshHover(fromPointer, hoverBox);
   }
   if (picked && pv.label) {
     const text = textOf(picked.L);
@@ -2767,7 +2874,7 @@ function tick(now) {
   // fu/r2-interaction: the high-lift drive too (sort review, blocker: the Fowler flaps stay at 0° for the first ~127
   // drive degrees, so neither the pose, a vary nor the readout changed and the loop slept mid-drive at the stand)
   const hlDriving = !pv.paused && !calm && Boolean(sim.state.hlMoving);
-  const moving = hlDriving || cabinEasing || Boolean(transit) || (pv.seek && !pv.paused) || (!pv.paused && !calm && Math.abs(sim.state.speed) > 0.05) || turnTarget !== null || Math.abs(omega) > 0.5 || drag || Math.abs(env.zoom.v) > 1e-4 || Math.abs(env.cx.v) > 1e-3 || Math.abs(env.cy.v) > 1e-3;
+  const moving = hlDriving || cabinEasing || Boolean(transit) || (pv.seek && !pv.paused) || (!pv.paused && !calm && Math.abs(sim.state.speed) > 0.05) || turnTarget !== null || Math.abs(omega) > 0.5 || dragging || Math.abs(env.zoom.v) > 1e-4 || Math.abs(env.cx.v) > 1e-3 || Math.abs(env.cy.v) > 1e-3;
   const glBusy = typeof A3M8 !== "undefined" && A3M8.animating ? A3M8.animating(fx) : !calm;
   const quiet = !moving && !glBusy && (pv.paused || pv.mode === "hold") && !setRan && !alphaChanged && shownCore === lastShown;
   lastShown = shownCore;
@@ -2804,7 +2911,7 @@ still.addEventListener("change", () => {
 // values and springs (zoom, centre, cutaway, lights), the rewind history, the tour, the pause, a seek, the reader's
 // settings, the turntable and its inertia, Inspect and a view change in flight, an armed action and the idle timer.
 // Not carried: render caches and the quality governor, which start as on a first load. The figure it replaces keeps
-// running while this one mounts, so the state is taken twice: peek() to warm up on, take() (which stops it) to show
+// running while this one mounts. Take one snapshot for warm-up and another to draw the first visible frame.
 const carryLets = () => ({ historyClock, seekRecorded, idleArmed, holdAt, wasSettled, reducedTugHeld, doneSaid, tugSaid, readerCabin, tourCut, engSeq, lever, leverDir, checkT, checkStill, omega, turnTarget, clock, inspectCabin });
 A3.snapshot = () =>
   structuredClone({
@@ -2820,7 +2927,6 @@ A3.snapshot = () =>
     lightState,
     idleLeft: idleArmed && pv.mode === "hold" ? Math.max(0, idleDue - performance.now()) : null,
   });
-const carry = typeof A3RT_CARRY !== "undefined" ? A3RT_CARRY : null;
 const restore = (C) => {
   clearTimeout(idleTimer);
   armed = inspect = transit = null;
@@ -2876,15 +2982,15 @@ const syncAll = () => {
   syncLegend();
   writeReadout();
 };
-if (carry && carry.take) await A3RT_pace();
-if (carry) restore(carry.peek ? carry.peek() : carry);
+if (warming) await A3RT_pace();
+if (carry) restore(warming ? carry.snapshot() : carry);
 syncAll();
 // fu/lights: the first tick in a task of its own (item 34)
 await new Promise((done) => setTimeout(done, 0));
 // fu/lights end
-if (carry && carry.take) {
+if (warming) {
   await warmUp();
-  restore(carry.take());
+  restore(carry.snapshot());
   syncAll();
   warming = false;
 }

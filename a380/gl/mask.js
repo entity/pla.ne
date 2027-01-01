@@ -59,10 +59,11 @@ const A3Mask = (() => {
       const s = Math.min(2, Math.sqrt(maxPixels / (cw * ch)), maxTex / cw, maxTex / ch);
       const w = Math.max(1, Math.round(cw * s));
       const h = Math.max(1, Math.round(ch * s));
+      // At the pixel cap a wider canvas can keep the same texture. Its pixels now cover fewer mask texels.
+      scale = w / cw;
       if (w === width && h === height) return false;
       width = w;
       height = h;
-      scale = w / cw;
       gl.bindTexture(gl.TEXTURE_2D, texture);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
@@ -162,6 +163,11 @@ const A3Mask = (() => {
       if (!order) return false;
       if (idByRun.length !== frames.length) idByRun = new Int32Array(frames.length);
       idByRun.fill(0);
+      // Inspect sees only a slice of the airframe. Keep the whole paint order for the lights' ids, but leave out
+      // hulls that cannot reach the texture, even at the longest mitre (2g) and with a texel to spare.
+      const pad = 2 * g + Math.max(view[0] / width, view[1] / height);
+      const x = view[2] ?? 0;
+      const y = view[3] ?? 0;
       at = 0;
       for (let k = 0; k < order.length; k++) {
         const index = order[k];
@@ -169,6 +175,8 @@ const A3Mask = (() => {
         idByRun[index] = id;
         const f = frames[index];
         if (!f) continue;
+        const b = f.box;
+        if (b[2] < x - pad || b[0] > x + view[0] + pad || b[3] < y - pad || b[1] > y + view[1] + pad) continue;
         if (skip && skip(index)) continue; // a part faded out on the page (an Inspect view) does not occlude
         if (f.quadN) for (let q = 0; q < f.quadN; q++) addPolygon(f.quadList[q][0], f.quadList[q][1], id);
         else addPolygon(f.hull, f.hullN, id);

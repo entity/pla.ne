@@ -65,9 +65,13 @@ const A3GL = (() => {
   /** The kit's glLayer from a linked program (the same object: gl, program, extensions, set, draw, clear). */
   function finishLayer(gl, program, vs, fs, enabled, { canvas, view: drawn, camera, uniforms = [], fixed = {}, maxRatio = 1.5, onError }) {
     if (gl.isContextLost()) return null;
-    if (!gl.getShaderParameter(vs, gl.COMPILE_STATUS)) return onError(gl.getShaderInfoLog(vs)), null;
-    if (!gl.getShaderParameter(fs, gl.COMPILE_STATUS)) return onError(gl.getShaderInfoLog(fs)), null;
-    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return onError(gl.getProgramInfoLog(program)), null;
+    // A successful link already proves both shaders compiled. Only ask the driver for
+    // individual results on failure: those reads can stall a frame during the opening tour.
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+      if (!gl.getShaderParameter(vs, gl.COMPILE_STATUS)) return onError(gl.getShaderInfoLog(vs)), null;
+      if (!gl.getShaderParameter(fs, gl.COMPILE_STATUS)) return onError(gl.getShaderInfoLog(fs)), null;
+      return onError(gl.getProgramInfoLog(program)), null;
+    }
     gl.useProgram(program);
     const buffer = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
@@ -79,9 +83,13 @@ const A3GL = (() => {
     for (const name of ["uCanvas", "uView", "uOrigin", "uK", "uCam", "uTime", ...uniforms, ...Object.keys(fixed)]) where[name] = gl.getUniformLocation(program, name);
     const types = {};
     const active = gl.getProgramParameter(program, gl.ACTIVE_UNIFORMS);
+    let uniformVectors = 0;
     for (let index = 0; index < active; index++) {
       const u = gl.getActiveUniform(program, index);
-      if (u) types[u.name.replace(/\[0\]$/, "")] = u.type;
+      if (u) {
+        types[u.name.replace(/\[0\]$/, "")] = u.type;
+        uniformVectors += u.size;
+      }
     }
     let painted = false;
     // fu/perf: the canvas box cached until a ResizeObserver reports a change, as kit/gl.mjs does (kit patch 21): read
@@ -127,6 +135,7 @@ const A3GL = (() => {
     return {
       gl,
       program,
+      uniformVectors,
       extensions: enabled,
       set(values = {}) {
         use();
@@ -300,6 +309,7 @@ const A3GL = (() => {
       extensions: D.extensions, onError: (spec, message) => errors.push(`${spec.id}: ${message}`) };
     info = { ok: false, pending: want.length, parallel, renderer: null, max: 0, need: 0, errors, compileMs: 0, programs: [] };
     const vectors = (layer) => {
+      if (layer.uniformVectors !== undefined) return layer.uniformVectors;
       const g = layer.gl;
       const count = g.getProgramParameter(layer.program, g.ACTIVE_UNIFORMS);
       let rows = 0;
@@ -419,11 +429,9 @@ const A3GL = (() => {
       const passes = list.passes;
       passes.begin(fx.clock);
       for (const spec of active) {
-        const pass = (values, box) => {
-          if (!box) return 0;
-          spec.layer.set(values);
-          return passes.pass({}, box, fx.clock, spec.layer);
-        };
+        // Each effect supplies the uniforms for this box. Let the scissor reject off-screen boxes before
+        // binding the program or uploading its values (the runway sets its own shared values before its tiles).
+        const pass = (values, box) => passes.pass(values, box, fx.clock, spec.layer);
         spec.draw(fx, pass, spec);
       }
       passes.end();

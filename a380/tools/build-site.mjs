@@ -12,17 +12,18 @@
 //                by default they are captured with scripts/drive.mjs (headless Chrome, WebGL on the GPU) once per page
 //                build and kept in a380/tmp/site-shots/<page hashes>/; --fresh-shots captures again
 //
-// The pages are copied byte for byte apart from additions in <head> (meta tags, icons, a small stylesheet and an inline
-// script), at the top of <main> (the no-JavaScript and cannot-start notes) and at its end, after the figure (the
-// no-WebGL note and the site bar: theme toggle and credits link). The figure's own markup, data and scripts are not
-// changed, and the card sits where it sits in the shipping page (site-check.mjs --layout checks both). Prints each file's raw, gzip and
-// brotli sizes and writes them to a380/tmp/site-report.json.
+// --no-plans     keep the standalone page's in-browser airframe compiler. By default headless Chrome records the
+//                drawing instructions for both themes and both viewport widths when the site is built.
+//
+// The card sits where it sits in the shipping page (site-check.mjs --layout checks both). Prints each file's raw,
+// gzip and brotli sizes and writes them to a380/tmp/site-report.json.
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { brotliCompressSync, constants, gzipSync, inflateRawSync } from "node:zlib";
+import { airframePlan } from "./airframe-plan.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const A380 = resolve(HERE, "..");
@@ -311,6 +312,39 @@ const SECTION = (text, name, theme) => {
   if (a < 0 || b < a) fail(`the ${theme} page has no ${name} section (built before the theme switch? rebuild it)`);
   return text.slice(a + open.length, b);
 };
+// The standalone page keeps its original SVG compiler. On the site run it
+// here, before hashing the assets, once per theme. A small parent frame lets
+// the same document visit both widths without starting another Chrome.
+async function compileAirframe(theme, text) {
+  const marker = "/*@airframe-plan@*/";
+  if (has("--no-plans") || !text.includes(marker)) return null;
+  const inject = `window.recordAirframe = () => (${airframePlan})(stage.querySelector('svg[data-live="airframe"]'), controller.scene().runs, DATA.varyFns, cpCompilePart, cpScratch()); return;`;
+  const source = text.replace(marker, () => inject);
+  const dir = join(A380, "tmp", "site-plans", hash(source, 16));
+  const output = join(dir, "airframe.json");
+  if (!existsSync(output)) {
+    mkdirSync(dir, { recursive: true });
+    const page = join(dir, "index.html");
+    const steps = join(dir, "drive.json");
+    writeFileSync(join(dir, "figure.html"), source);
+    writeFileSync(page, '<!doctype html><iframe width="1440" height="900" src="figure.html"></iframe>');
+    writeFileSync(steps, JSON.stringify([
+      ["until", "frames[0].recordAirframe"],
+      ["save", output, "frames[0].recordAirframe()"],
+    ]));
+    try {
+      await run([join(ROOT, "scripts", "drive.mjs"), page, "--actions", steps, "--no-webgl"], join(dir, "drive.txt"));
+    } catch (error) {
+      // A build with previously captured images can run on a host without Chrome.
+      if (!String(error).includes("No Chrome found")) throw error;
+      log("no Chrome available, keeping the in-page SVG compiler");
+      return null;
+    }
+  }
+  const plan = JSON.parse(readFileSync(output, "utf8"));
+  log(`${theme}: compiled ${Object.keys(plan.parts).length} airframe parts (${Object.keys(plan.small).length} narrow variants)`);
+  return plan;
+}
 const split = {};
 for (const theme of ["dark", "light"]) {
   const text = html[theme];
@@ -320,9 +354,14 @@ for (const theme of ["dark", "light"]) {
   const boot = SECTION(text, "boot", theme);
   const b64 = /atob\("([A-Za-z0-9+/=]+)"\)/.exec(boot)?.[1];
   if (!b64) fail(`the ${theme} page carries no payload (a verify or svg-painter build?)`);
-  const payload = inflateRawSync(Buffer.from(b64, "base64"));
+  let payload = inflateRawSync(Buffer.from(b64, "base64"));
   const p = JSON.parse(payload.toString("utf8"));
   for (const key of ["deck", "airframe", "turn", "gl"]) if (p[key] === undefined) fail(`the ${theme} payload has no ${key}`);
+  const plan = await compileAirframe(theme, text);
+  if (plan) {
+    const { markup, ...drawing } = plan;
+    payload = Buffer.from(JSON.stringify({ ...p, airframe: markup, plan: drawing }));
+  }
   split[theme] = { before: text.slice(0, open), after: text.slice(close + "</script>".length), runtime: SECTION(text, "runtime", theme), theme: SECTION(text, "theme", theme), payload, stamp: /window\.__a380Source = \{[^;\n]*\};/.exec(text)?.[0] ?? "" };
 }
 if (split.dark.runtime !== split.light.runtime) fail("the two pages' runtimes differ: build both from the same tree (--rebuild)");
@@ -357,6 +396,7 @@ const SITE_CSS = `
 .site-note strong{color:var(--anatomy-strong);font-weight:600}
 .site-note img{display:block;width:100%;height:auto;margin-top:10px;border-radius:6px}
 .iso.a3-theme-host{display:contents}
+.iso.a3-theme-host[inert]>.iso-figure{opacity:0}
 @media (any-pointer:coarse){.site-bar a,.site-theme span{display:inline-flex;align-items:center;min-height:44px;padding:0 12px}.site-bar a{padding:0 14px}}
 `.trim();
 // the theme, picked in <head> before anything is painted: ?theme=system|light|dark (stored, then taken off the address),
@@ -398,7 +438,7 @@ const THEME_CHOICES = [["system", "System"], ["light", "Light"], ["dark", "Dark"
 const bar = () =>
   `<nav class="site-bar" aria-label="Site"><div class="site-bar-row"><span class="site-theme-row"><span aria-hidden="true">Theme</span><fieldset class="site-theme"><legend>Theme</legend>${THEME_CHOICES.map(([v, label]) => `<label><input type="radio" name="a3-theme" value="${v}"${v === "system" ? " checked" : ""}><span>${label}</span></label>`).join("")}</fieldset></span><span class="site-sr" id="site-theme-said" aria-live="polite"></span><a href="credits.html">Credits</a></div></nav>` +
   `<script>(function(){var p=window.__a3site&&__a3site.pref;if(p)for(var r of document.querySelectorAll('input[name="a3-theme"]'))r.checked=r.value===p})()</script>`;
-// the page's module script: boots the picked theme, then wires the switch. A switch (or, on System, a change of the
+// the page's module script: wires the switch and boots the picked theme. A switch (or, on System, a change of the
 // system's scheme while the page is open) loads the other theme (prefetched at idle after first light), takes the
 // figure's state (A3.snapshot: phase and model, bearing, Inspect, cutaway, doors, pause, the tour, the reader's
 // settings) and boots the other theme in a fresh copy of the figure's markup with that state. The old figure runs on over
@@ -411,7 +451,8 @@ const KEY = "a380-theme";
 const RT = window.__A3RT;
 const BG = ${JSON.stringify(PAGE_BG)};
 const mq = matchMedia("(prefers-color-scheme: light)");
-const want = () => (S.pref === "system" ? (mq.matches ? "light" : "dark") : S.pref);
+const wantSystem = () => (mq.matches ? "light" : "dark");
+const want = () => (S.pref === "system" ? wantSystem() : S.pref);
 const texts = {};
 const payloadText = (t) =>
   (texts[t] ??= fetch(ASSETS[t].json).then((r) => {
@@ -421,8 +462,9 @@ const payloadText = (t) =>
     delete texts[t];
     throw e;
   });
-const themeOf = async (t) => {
+const themeOf = async (t, signal) => {
   const [, text] = await Promise.all([import(new URL(ASSETS[t].js, document.baseURI).href), payloadText(t)]);
+  signal?.throwIfAborted();
   return { ...window.__A3THEME[t], p: JSON.parse(text) };
 };
 let host = document.querySelector(".a3-theme-host");
@@ -430,7 +472,8 @@ for (const s of host.querySelectorAll(":scope > script")) s.remove();
 const template = host.cloneNode(true);
 host.setAttribute("data-theme", S.theme);
 let current = S.theme;
-let fig = (window.__a380Figure = await RT.boot(await themeOf(current)));
+let fig;
+const snapshot = () => fig.snapshot();
 const setMeta = (t) => {
   const cs = document.querySelector('meta[name="color-scheme"]');
   if (cs) cs.content = t;
@@ -446,104 +489,136 @@ const pinPage = () => {
   for (const k of ["background-color", "color", "color-scheme"]) pinned.push([k, cs.getPropertyValue(k)]);
   for (const [k, v] of pinned) body.style.setProperty(k, v);
   body.setAttribute("data-theme", "switching");
+  const main = host.parentElement;
+  const position = main.style.position;
+  if (getComputedStyle(main).position === "static") main.style.position = "relative";
   return () => {
+    main.style.position = position;
+    body.setAttribute("data-theme", fig.theme);
     for (const [k] of pinned) body.style.removeProperty(k);
   };
 };
-let freezes = 0;
 const freeze = (oldHost) => {
   const figure = oldHost.querySelector(".iso-figure");
-  const n = ++freezes;
+  // Keep the old SVG references paired with their definitions, including the deck's circular clip.
+  // Save only changed attributes so cancellation can restore the same live DOM.
+  const edits = [];
+  const rewrite = (attr, value) => {
+    if (value === attr.value) return;
+    edits.push([attr, attr.value]);
+    attr.value = value;
+  };
   const ids = new Map();
-  for (const svg of figure.querySelectorAll("svg")) {
-    for (const e of svg.querySelectorAll("[id]")) {
-      ids.set(e.id, \`\${e.id}--was\${n}\`);
-      e.id = ids.get(e.id);
+  for (const e of figure.querySelectorAll("[id]")) {
+    const next = e.id + "--was";
+    ids.set(e.id, next);
+    rewrite(e.getAttributeNode("id"), next);
+  }
+  const ref = /url\\(\\s*["']?#([^"')\\s]+)["']?\\s*\\)/g;
+  for (const e of figure.querySelectorAll("svg *"))
+    for (const a of e.attributes) {
+      const v = a.value;
+      if (v.includes("url(")) rewrite(a, v.replace(ref, (m, id) => (ids.has(id) ? "url(#" + ids.get(id) + ")" : m)));
+      else if (a.localName === "href" && v[0] === "#" && ids.has(v.slice(1))) rewrite(a, "#" + ids.get(v.slice(1)));
     }
-  }
-  if (ids.size) {
-    const ref = /url\\(\\s*["']?#([^"')\\s]+)["']?\\s*\\)/g;
-    for (const svg of figure.querySelectorAll("svg"))
-      for (const e of svg.querySelectorAll("*"))
-        for (const a of e.attributes) {
-          const v = a.value;
-          if (v.includes("url(")) {
-            const next = v.replace(ref, (m, id) => (ids.has(id) ? \`url(#\${ids.get(id)})\` : m));
-            if (next !== v) a.value = next;
-          } else if ((a.localName === "href") && v[0] === "#" && ids.has(v.slice(1))) a.value = \`#\${ids.get(v.slice(1))}\`;
-        }
-  }
-  // (not the SVG ids renamed above: without them the deck lost its clip, and its runway ran out over the platter's rim)
-  for (const e of figure.querySelectorAll("[id]")) if (!e.closest("svg")) e.removeAttribute("id");
-  const main = oldHost.parentElement;
-  if (getComputedStyle(main).position === "static") main.style.position = "relative";
+  const style = figure.style.cssText;
   const box = figure.getBoundingClientRect();
-  const at = main.getBoundingClientRect();
-  Object.assign(figure.style, { position: "absolute", left: \`\${box.left - at.left}px\`, top: \`\${box.top - at.top}px\`, width: \`\${box.width}px\`, height: \`\${box.height}px\`, margin: "0", zIndex: "3", pointerEvents: "none" });
+  const at = oldHost.parentElement.getBoundingClientRect();
+  Object.assign(figure.style, { position: "absolute", left: box.left - at.left + "px", top: box.top - at.top + "px", width: box.width + "px", height: box.height + "px", margin: "0", zIndex: "3", pointerEvents: "none" });
   figure.inert = true;
   figure.setAttribute("aria-hidden", "true");
+  return () => {
+    for (const [attr, value] of edits) attr.value = value;
+    figure.style.cssText = style;
+    figure.inert = false;
+    figure.removeAttribute("aria-hidden");
+  };
 };
+async function replaceFigure(theme, signal) {
+  const old = fig;
+  const fresh = template.cloneNode(true);
+  fresh.setAttribute("data-theme", theme.name);
+  fresh.inert = true;
+  const unpin = pinPage();
+  let unfreeze;
+  try {
+    unfreeze = freeze(host);
+    host.before(fresh);
+    fig = window.__a380Figure = await RT.boot(theme, { snapshot, signal }, fresh);
+  } catch (error) {
+    fresh.remove();
+    unfreeze?.();
+    throw error;
+  } finally {
+    unpin();
+  }
+  // Commit only after the new figure has drawn a full frame from the latest snapshot.
+  old.stop();
+  host.remove();
+  host = fresh;
+  host.inert = false;
+  setTimeout(() => old.release(), 300); // keep context release off the new figure's first frames
+}
 const said = document.getElementById("site-theme-said");
 const radios = [...document.querySelectorAll('input[name="a3-theme"]')];
 const syncRadios = () => {
   for (const r of radios) r.checked = r.value === S.pref;
 };
-let busy = false;
-async function apply(announce) {
-  syncRadios();
-  const t = want();
-  if (busy || t === current) return;
-  busy = true;
+const remember = (pref) => {
+  S.pref = pref;
   try {
-    const theme = await themeOf(t);
-    if (want() === t) {
-      const old = fig;
-      const oldHost = host;
-      // the old figure keeps running until the new one is ready to show: its state is taken then, and it stops
-      const carry = { peek: () => old.snapshot(), take: () => { const C = old.snapshot(); old.stop(); return C; } };
-      const unpin = pinPage();
-      freeze(oldHost);
-      const fresh = template.cloneNode(true);
-      fresh.setAttribute("data-theme", t);
-      oldHost.before(fresh);
-      host = fresh;
-      try {
-        fig = window.__a380Figure = await RT.boot(theme, carry, fresh);
-        current = t;
-      } finally {
-        document.body.setAttribute("data-theme", t);
-        unpin();
-        setMeta(t);
-        old.stop();
-        oldHost.remove();
-        setTimeout(() => old.release(), 300); // (its contexts' release is not the new figure's first frames')
-      }
-      if (announce && said) said.textContent = \`\${t === "light" ? "Light" : "Dark"} theme\${S.pref === "system" ? " (system)" : ""}\`;
-    }
-  } catch (e) {
-    // (a theme that cannot load is not retried in a loop: the switch shows the theme that is on screen)
-    console.error(e);
-    busy = false;
-    S.pref = current;
-    syncRadios();
+    localStorage.setItem(KEY, pref);
+  } catch (_) {}
+};
+let pending = null;
+let activePref = S.pref;
+async function apply(announce) {
+  if (!fig) return; // the first boot checks the latest selection when it finishes
+  const t = want();
+  if (pending) {
+    if (pending.theme !== t) pending.controller.abort();
     return;
   }
-  busy = false;
+  if (t === current) {
+    activePref = S.pref;
+    return;
+  }
+  const controller = new AbortController();
+  pending = { theme: t, controller };
+  const { signal } = controller;
+  try {
+    const theme = await themeOf(t, signal);
+    await replaceFigure(theme, signal);
+    current = S.theme = t;
+    setMeta(t);
+    if (announce && said) said.textContent = (t === "light" ? "Light" : "Dark") + " theme" + (S.pref === "system" ? " (system)" : "");
+  } catch (error) {
+    if (!signal.aborted) {
+      console.error(error);
+      // Keep the last working preference unless the system itself changed underneath it.
+      remember(activePref === "system" && wantSystem() !== current ? current : activePref);
+      syncRadios();
+      if (said) said.textContent = "Could not switch themes. The " + current + " theme is still active.";
+    }
+  } finally {
+    pending = null;
+  }
   if (want() !== current) apply(announce);
+  else activePref = S.pref;
 }
+// A native radio can already have changed while the module was loading.
+const checked = radios.find((r) => r.checked);
+if (checked && checked.value !== S.pref) remember(checked.value);
 for (const r of radios)
   r.addEventListener("change", () => {
     if (!r.checked) return;
-    S.pref = r.value;
-    try {
-      localStorage.setItem(KEY, S.pref);
-    } catch (_) {}
+    remember(r.value);
     apply(true);
   });
 mq.addEventListener("change", () => {
   if (S.pref === "system") apply(true);
 });
-syncRadios();
+fig = window.__a380Figure = await RT.boot(await themeOf(current), null, host);
 // the other theme at idle after first light (the GL programs compiled, the cross-fade done), so a switch is near-instant
 const other = () => (current === "light" ? "dark" : "light");
 const idle = window.requestIdleCallback ?? ((fn) => setTimeout(fn, 200));
@@ -563,7 +638,7 @@ if (themes) for (const type of ["pointerenter", "focusin"]) themes.addEventListe
   if (n > 3 || !g || (g.pending === 0 && (!g.ok || A.pv.glShare >= 0.999))) prefetch();
   else setTimeout(() => wait(n + 1), 250);
 })(0);
-if (want() !== current) apply(false);`;
+apply(false);`;
 // index.html: the figure page (the dark build's markup, which is the light build's apart from the theme attributes)
 // with the site layer, its scripts replaced by the runtime, the theme picked in <head> and the switch
 const unescape = (s) => s.replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");

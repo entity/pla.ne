@@ -1,6 +1,6 @@
 // a380/runtime-shell.js: the figure's theme-independent runtime (the theme switch). build.mjs puts the whole page
 // script (the kit, the model `M`, follow `F`, the GL page files and live.js with the modules' scripts) at the BODY
-// marker, inside boot(), so every boot has state of its own. Everything that state starts outside the figure's own
+// marker, inside mount(), so every boot has state of its own. Everything that state starts outside the figure's own
 // elements is tracked (frame callbacks, timers, document and media-query listeners, observers, WebGL contexts), so
 // stop() and release() end it all and the figure can be booted again, in the other theme, from a snapshot of its state
 // (A3.snapshot() in live.js). The theme itself (its data, the vary functions, the layers' markup, the turn and GL
@@ -44,12 +44,27 @@ window.__A3RT = (() => {
     }
     R.ctxs.clear();
   }
-  // `A3RT_CARRY`: another figure's state to start from, or { peek, take } while that figure still runs (a theme switch:
-  // take() must stop it). `root`: the element the figure's markup is in, when the page holds two
-  async function boot(THEME, A3RT_CARRY = null, root = realDoc) {
-    if (live && !(A3RT_CARRY && A3RT_CARRY.take)) throw new Error("a380: a figure is live; dispose it before booting another");
+  // A switch takes two snapshots of the running figure, before warm-up and immediately before the first frame.
+  // Keep the previous tracker and hooks outside mount's closures so the new figure never retains the old one.
+  async function boot(theme, carry = null, root = realDoc) {
+    if (live && !carry?.snapshot) throw new Error("a380: a figure is live; dispose it before booting another");
+    const previous = live;
+    const hooks = { __a380: W.__a380, __isoTurn: W.__isoTurn, __a380m8: W.__a380m8 };
     const R = { dead: false, raf: new Set(), timers: new Set(), intervals: new Set(), docL: [], mql: [], obs: [], ctxs: new Set() };
     live = R;
+    try {
+      const figure = await mount(theme, carry, root, R);
+      carry?.signal?.throwIfAborted();
+      return figure;
+    } catch (error) {
+      release(R);
+      live = previous;
+      Object.assign(W, hooks);
+      throw error;
+    }
+  }
+  // A3RT_CARRY is either a saved state, or { snapshot, signal } during a live switch.
+  async function mount(THEME, A3RT_CARRY, root, R) {
     // the boot's own frame callbacks and timers: none runs after dispose()
     const requestAnimationFrame = (cb) => {
       const id = W.requestAnimationFrame((t) => {
@@ -119,10 +134,11 @@ window.__A3RT = (() => {
     // for its own frame, took 3-4 s at 60 Hz. pace(true) gives the frame now; null for a mount with nothing running
     let workFrom = W.performance.now();
     const A3RT_pace =
-      A3RT_CARRY && A3RT_CARRY.take
+      A3RT_CARRY?.snapshot
         ? async (now = false) => {
             if (!now && W.performance.now() - workFrom < 32) return;
             await new Promise((done) => requestAnimationFrame(() => setTimeout(done, 0)));
+            A3RT_CARRY.signal?.throwIfAborted();
             workFrom = W.performance.now();
           }
         : null;
