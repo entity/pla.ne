@@ -195,7 +195,9 @@ const A3RUNWAY = (() => {
     // again above about 8,000 ft; a broken cloud deck from about 2,000 ft, drifting slower
     // the country stays faint under the cloud deck (it shows through the gaps at 10,000 ft)
     const landA = Math.round((1 - alt) * (1 - 0.62 * smooth(1800, 3200, h)) * seek * 1000) / 1000;
-    const cloudA = Math.round(smooth(500, 2200, h) * seek * 1000) / 1000;
+    // never quite 1: at full opacity Chrome drops the group's layer and draws the gradients straight to the tile, and
+    // compiling that second path stalled the GPU process for 100-130 ms as the climb passed 7,218 ft on a first visit
+    const cloudA = Math.round(Math.min(0.999, smooth(500, 2200, h) * seek) * 1000) / 1000;
     write(els.land, "opacity", String(landA));
     write(els.land, "visibility", landA > 0 ? "visible" : "hidden");
     write(els.land, "display", landA > 0 ? "inline" : "none");
